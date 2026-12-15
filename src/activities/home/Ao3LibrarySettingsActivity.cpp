@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include "Ao3FolderPickerActivity.h"
 #include "Ao3CoverAssignmentActivity.h"
+#include "Ao3RefreshActivity.h"
 #include "components/UITheme.h"
 #include "LibraryBuilder.h"
 #include "fontIds.h"
@@ -25,12 +26,13 @@ constexpr const char* kRowLabels[] = {
   "Never Index",
   "Index Batch Size",
   "Auto-Index on Library Open",
-  "Hide Finished Fics",
   "Filter Mode",
   "Merge Similar Tags",
   "Side Button Layout",
   "Customize Fandom Covers",
-  "Library Cleanup"
+  "Move EPUBs on Bookmark/Archive",
+  "Library Cleanup",
+  "Refresh Updated EPUBs"
 };
 }  // namespace
 
@@ -50,10 +52,10 @@ void Ao3LibrarySettingsActivity::loadSettings() {
   ao3Folder = doc["ao3Folder"] | "";
   batchSize = doc["batchSize"] | 10;
   autoIndexOnOpen = doc["autoIndexOnOpen"] | false;
-  hideFinished = doc["hideFinished"] | false;
   filterMode = static_cast<FilterMode>(doc["filterMode"] | 0);
   if (filterMode > FilterMode::FOLDER_TREE) filterMode = FilterMode::AUTOMATIC;
   swapNavButtons = doc["swapNavButtons"] | false;
+  moveEpubOnTransfer = doc["moveEpubOnTransfer"] | false;
   JsonArray arr = doc["excludedFolders"];
   if (!arr.isNull()) {
     for (JsonVariant val : arr) {
@@ -67,9 +69,9 @@ void Ao3LibrarySettingsActivity::saveSettings() {
   doc["ao3Folder"] = ao3Folder;
   doc["batchSize"] = batchSize;
   doc["autoIndexOnOpen"] = autoIndexOnOpen;
-  doc["hideFinished"] = hideFinished;
   doc["filterMode"] = static_cast<uint8_t>(filterMode);
   doc["swapNavButtons"] = swapNavButtons;
+  doc["moveEpubOnTransfer"] = moveEpubOnTransfer;
   JsonArray arr = doc["excludedFolders"].to<JsonArray>();
   for (const auto& folder : excludedFolders) {
     arr.add(folder);
@@ -149,7 +151,10 @@ void Ao3LibrarySettingsActivity::doCleanupStart() {
   
   const int mainRemoved = Ao3Librarian::sanitizeIndex(Ao3Paths::MAIN_INDEX);
   const int bookmarksRemoved = Ao3Librarian::sanitizeIndex(Ao3Paths::BOOKMARKS_INDEX);
-  cleanupRemovedCount = (mainRemoved < 0 || bookmarksRemoved < 0) ? -1 : mainRemoved + bookmarksRemoved;
+  const int repositoryRemoved = Ao3Librarian::sanitizeIndex(Ao3Paths::REPOSITORY_INDEX);
+  cleanupRemovedCount = (mainRemoved < 0 || bookmarksRemoved < 0 || repositoryRemoved < 0)
+                            ? -1
+                            : mainRemoved + bookmarksRemoved + repositoryRemoved;
   cleaningUpIndex = false;
   showingCleanupResult = true;
   requestUpdate(true);
@@ -161,7 +166,7 @@ void Ao3LibrarySettingsActivity::doCleanupDone() {
 }
 
 int Ao3LibrarySettingsActivity::listCount() const {
-  return 10;
+  return ROW_COUNT;
 }
 
 bool Ao3LibrarySettingsActivity::handleButtons() {
@@ -182,42 +187,42 @@ bool Ao3LibrarySettingsActivity::handleButtons() {
 void Ao3LibrarySettingsActivity::navigateButtons() {
   // Override navigation to natively skip the greyed-out Tag Merge row
   auto nextVisual = [this](int current) -> int {
-    int next = (current + 1) % 10;
-    if (next == 6 && filterMode != FilterMode::AUTOMATIC) next = 7;
+    int next = (current + 1) % ROW_COUNT;
+    if (next == 5 && filterMode != FilterMode::AUTOMATIC) next = 6;
     return next;
   };
 
   auto prevVisual = [this](int current) -> int {
-    int prev = (current + 9) % 10;
-    if (prev == 6 && filterMode != FilterMode::AUTOMATIC) prev = 5;
+    int prev = (current + ROW_COUNT - 1) % ROW_COUNT;
+    if (prev == 5 && filterMode != FilterMode::AUTOMATIC) prev = 4;
     return prev;
   };
 
   buttonNavigator.onNextRelease([this, nextVisual] {
     nav.selected = nextVisual(nav.selected);
-    nav.follow(10);
+    nav.follow(ROW_COUNT);
     requestUpdate();
   });
 
   buttonNavigator.onPreviousRelease([this, prevVisual] {
     nav.selected = prevVisual(nav.selected);
-    nav.follow(10);
+    nav.follow(ROW_COUNT);
     requestUpdate();
   });
 
   buttonNavigator.onNextContinuous([this] {
-    int next = (nav.selected + 2) % 10;
-    if (next == 6 && filterMode != FilterMode::AUTOMATIC) next = 7;
+    int next = (nav.selected + 2) % ROW_COUNT;
+    if (next == 5 && filterMode != FilterMode::AUTOMATIC) next = 6;
     nav.selected = next;
-    nav.follow(10);
+    nav.follow(ROW_COUNT);
     requestUpdate();
   });
 
   buttonNavigator.onPreviousContinuous([this] {
-    int prev = (nav.selected + 8) % 10;
-    if (prev == 6 && filterMode != FilterMode::AUTOMATIC) prev = 5;
+    int prev = (nav.selected + ROW_COUNT - 2) % ROW_COUNT;
+    if (prev == 5 && filterMode != FilterMode::AUTOMATIC) prev = 4;
     nav.selected = prev;
-    nav.follow(10);
+    nav.follow(ROW_COUNT);
     requestUpdate();
   });
 }
@@ -308,31 +313,34 @@ void Ao3LibrarySettingsActivity::activateIndex(int index) {
     saveSettings();
     requestUpdate();
   } else if (index == 4) {
-    hideFinished = !hideFinished;
-    saveSettings();
-    requestUpdate();
-  } else if (index == 5) {
     filterMode = (filterMode == FilterMode::AUTOMATIC)
                    ? FilterMode::FOLDER_TREE
                    : FilterMode::AUTOMATIC;
     saveSettings();
     requestUpdate();
-  } else if (index == 6) {
+  } else if (index == 5) {
     // Merge Similar Tags
     if (filterMode == FilterMode::AUTOMATIC) {
       auto handler = [this](const ActivityResult&) { requestUpdate(true); };
       startActivityForResult(std::make_unique<Ao3TagMergeActivity>(renderer, mappedInput), handler);
     }
-  } else if (index == 7) {
+  } else if (index == 6) {
     swapNavButtons = !swapNavButtons;
     saveSettings();
     requestUpdate();
-  } else if (index == 8) {                       
+  } else if (index == 7) {                       
     auto handler = [this](const ActivityResult&) { requestUpdate(true); };
     startActivityForResult(std::make_unique<Ao3CoverAssignmentActivity>(renderer, mappedInput), handler);
-  } else if (index == 9) {                      
+  } else if (index == 8) {
+    moveEpubOnTransfer = !moveEpubOnTransfer;
+    saveSettings();
+    requestUpdate();
+  } else if (index == 9) {
     showingCleanupConfirm = true;
     requestUpdate(true);
+  } else if (index == 10) {
+    auto handler = [this](const ActivityResult&) { requestUpdate(true); };
+    startActivityForResult(std::make_unique<Ao3RefreshActivity>(renderer, mappedInput), handler);
   }
 }
 
@@ -440,12 +448,12 @@ void Ao3LibrarySettingsActivity::buildScreen(UiScreen& uiScreen) {
     if (i == 0) rowValues[i] = formatFolderPill();
     if (i == 1) rowValues[i] = formatExclusionsPill();
     if (i == 2) rowValues[i] = std::to_string(batchSize);
-    if (i == 3) rowValues[i] = autoIndexOnOpen ? "ON" : "OFF";
-    if (i == 4) rowValues[i] = hideFinished ? "ON" : "OFF";
-    if (i == 5) rowValues[i] = (filterMode == FilterMode::FOLDER_TREE) ? "Folder Tree" : "Automatic";
-    if (i == 7) rowValues[i] = swapNavButtons ? "Scroll List" : "Open Panels";
+    if (i == 3) GUI.setCheckboxRow(rowItems[i], autoIndexOnOpen);
+    if (i == 4) rowValues[i] = (filterMode == FilterMode::FOLDER_TREE) ? "Folder Tree" : "Automatic";
+    if (i == 6) rowValues[i] = swapNavButtons ? "Scroll List" : "Open Panels";
+    if (i == 8) GUI.setCheckboxRow(rowItems[i], moveEpubOnTransfer);
     if (!rowValues[i].empty()) rowItems[i].value = rowValues[i].c_str();
-    if (i == 6 && filterMode != FilterMode::AUTOMATIC) rowItems[i].enabled = false;
+    if (i == 5 && filterMode != FilterMode::AUTOMATIC) rowItems[i].enabled = false;
   }
 
   // Capture body BEFORE list() consumes it
@@ -467,9 +475,9 @@ void Ao3LibrarySettingsActivity::buildScreen(UiScreen& uiScreen) {
   props.inputMask = fui::InputTouch;
   uiScreen.list(props);
 
-  // Dither mask over disabled "Merge Similar Tags" row (index 6)
-  if (filterMode != FilterMode::AUTOMATIC && 6 >= nav.top) {
-    const int visualRow = 6 - nav.top;
+  // Dither mask over disabled "Merge Similar Tags" row (index 5)
+  if (filterMode != FilterMode::AUTOMATIC && 5 >= nav.top) {
+    const int visualRow = 5 - nav.top;
     const int pyStart   = body.y + visualRow * stride;
     if (pyStart < body.y + body.height) {
       const int pyEnd = std::min(pyStart + rowH, body.y + body.height);

@@ -12,6 +12,7 @@
 #include <new>
 
 #include "../../Ao3Librarian.h"
+#include "../../BookStatus.h"
 #include "../../Ao3SavedSearchStore.h"
 #include "../../Ao3Search.h"
 #include "../../Ao3TagMergeStore.h"
@@ -25,6 +26,7 @@
 #include "../util/KeyboardEntryActivity.h"
 #include "Ao3IndexActivity.h"
 #include "Ao3LibrarySettingsActivity.h"
+#include "Ao3RefreshActivity.h"
 #include "Ao3MarkedForLaterStore.h"
 #include "BookActionActivity.h"
 // Silent restart to Dashboard or AO3 Library, depending on the hint set by the activity that
@@ -192,7 +194,8 @@ void Ao3LibraryActivity::loadPageCache(int page) {
 void Ao3LibraryActivity::loop() {
   // Still loading — loadViewEntries() will flip indexState on first call
   if (indexState == IndexState::UNKNOWN) {
-    if (autoIndexOnOpen_ && !autoIndexLaunched_ && !ao3Folder.empty()) {
+    if (mode_ == Ao3LibraryMode::REGULAR && autoIndexOnOpen_ && !autoIndexLaunched_ &&
+        !ao3Folder.empty()) {
       bool full = false;
       {
         HalFile f;
@@ -236,10 +239,8 @@ void Ao3LibraryActivity::loop() {
         };
 
         // Pass autoFinishIfEmpty = true, headless = true
-        if (mode_ == Ao3LibraryMode::REGULAR) {
-          g_silentReturnHint = {SILENT_TARGET_AO3_LIBRARY, static_cast<uint8_t>(mode_),
-                                static_cast<int16_t>(selectorIndex)};
-        }
+        g_silentReturnHint = {SILENT_TARGET_AO3_LIBRARY, static_cast<uint8_t>(mode_),
+                              static_cast<int16_t>(selectorIndex)};
         startActivityForResult(std::make_unique<Ao3IndexActivity>(
                                    renderer, mappedInput, Ao3IndexMode::DIRECTORY, "", true, true),
                                handler);
@@ -255,9 +256,13 @@ void Ao3LibraryActivity::loop() {
   if (filterPanel.isOpen()) {
     const auto outcome = filterPanel.loop();
     if (outcome == Ao3FilterPanel::LoopOutcome::OPEN_KEYBOARD) {
+      static constexpr const char* kSearchTitles[4] = {
+          "Search All", "Search Title", "Search Author", "Search Series"};
       const int scope = filterPanel.pendingSearchScope();
+      const char* kbTitle =
+          (scope >= 0 && scope < 4) ? kSearchTitles[scope] : "Search";
       auto kb = std::make_unique<KeyboardEntryActivity>(
-          renderer, mappedInput, "Search", filterPanel.pendingQuery(),
+          renderer, mappedInput, kbTitle, filterPanel.pendingQuery(),
           sizeof(SortFilterState::query) - 1);
       startActivityForResult(std::move(kb), [this, scope](const ActivityResult& res) {
         if (!res.isCancelled) {
@@ -404,16 +409,10 @@ void Ao3LibraryActivity::loop() {
         return;
       }
 
-      // Title+author band of each visible entry (the dithered selection area), or -1.
-      // Horizontal span mirrors renderEntry: textX - 8 .. screenWidth - 15, where
-      // textX = 20 + 56 + 15; band height = selectionHeight (56) + 6.
+      const int pageStart = (static_cast<int>(selectorIndex) / 3) * 3;
+      const int totalEntries = static_cast<int>(viewEntries.size());
       auto entryAt = [&](const int x, const int y) -> int {
-        const int bandTop = contentStartPx_ - 3;
-        if (entrySlotPx_ <= 0 || x < 20 + 56 + 15 - 8 || x >= sw - 15 || y < bandTop) return -1;
-        const int row = (y - bandTop) / entrySlotPx_;
-        if (row > 2 || (y - bandTop) % entrySlotPx_ >= 56 + 6) return -1;
-        const int idx = (static_cast<int>(selectorIndex) / 3) * 3 + row;
-        return idx < static_cast<int>(viewEntries.size()) ? idx : -1;
+        return cardLayout_.hitTest(x, y, sw, pageStart, totalEntries);
       };
 
       if (mappedInput.wasScreenTapped(tx, ty)) {
@@ -426,8 +425,8 @@ void Ao3LibraryActivity::loop() {
           return;
         }
 
-        // Tapping anywhere in the bottom 56px band opens the manage panel
-        if (ty >= renderer.getScreenHeight() - 56) {
+        // Tapping anywhere in the 48px Bottom Manage bar opens the manage panel
+        if (ty >= renderer.getScreenHeight() - 48) {
           screenState = ScreenState::MANAGE_PANEL;
           managePanelRowIndex = 0;
           requestUpdate(true);
@@ -521,11 +520,15 @@ void Ao3LibraryActivity::loop() {
 
     // Up/Down/Left/Right all cycle between the 2 entries
     auto cycleNext = [this] {
-      managePanelRowIndex = (managePanelRowIndex + 1) % 2;
+      managePanelRowIndex = mode_ == Ao3LibraryMode::REGULAR
+                                ? (managePanelRowIndex + 1) % 2
+                                : 0;
       requestUpdate(true);
     };
     auto cyclePrev = [this] {
-      managePanelRowIndex = (managePanelRowIndex + 1) % 2;
+      managePanelRowIndex = mode_ == Ao3LibraryMode::REGULAR
+                                ? (managePanelRowIndex + 1) % 2
+                                : 0;
       requestUpdate(true);
     };
 
@@ -560,13 +563,20 @@ void Ao3LibraryActivity::loop() {
           executeManagePanel = true;
         } else if (ty >= firstRowY + 60 && ty <= firstRowY + 60 + 52) {
           managePanelRowIndex = 1;
-          executeManagePanel = true;
+          executeManagePanel = mode_ == Ao3LibraryMode::REGULAR;
         }
       }
     }
 
     if (executeManagePanel) {
-      if (managePanelRowIndex == 0) {
+      if (managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR) {
+        screenState = ScreenState::LIBRARY;
+        auto handler = [this](const ActivityResult&) {
+          rebuildViewEntries();
+          requestUpdate(true);
+        };
+        startActivityForResult(std::make_unique<Ao3RefreshActivity>(renderer, mappedInput), handler);
+      } else if (managePanelRowIndex == 0) {
         // "Index New Books" / "Reindex Bookmarks"
         bool hasFolder = (mode_ == Ao3LibraryMode::BOOKMARKS);
         if (!hasFolder) {
@@ -628,7 +638,7 @@ void Ao3LibraryActivity::loop() {
                                                  false, false, mode_),
               handler);
         }
-      } else {
+      } else if (mode_ == Ao3LibraryMode::REGULAR) {
         // "AO3 Library Settings"
         screenState = ScreenState::LIBRARY;
         FilterMode oldMode = filterMode;
@@ -715,7 +725,9 @@ void Ao3LibraryActivity::renderLibrary(RenderLock& lock) {
   const char* rawTitle =
       filterPanel.hasActiveFilter()
           ? filterPanel.activeFandom()
-          : (mode_ == Ao3LibraryMode::BOOKMARKS ? "Bookmarked Fics" : "AO3 Library");
+          : (mode_ == Ao3LibraryMode::BOOKMARKS
+                 ? "Bookmarked Fics"
+                 : (mode_ == Ao3LibraryMode::REPOSITORY ? "AO3 Repository" : "AO3 Library"));
 
   const int maxTitleWidth = std::max(0, rightLimit - titleX);
   const std::string headerTitle =
@@ -757,6 +769,9 @@ void Ao3LibraryActivity::renderLibrary(RenderLock& lock) {
                                 "No bookmarked fics yet.");
       renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2 + 12,
                                 "Bookmark a fic from the hold CONFIRM menu.");
+    } else if (mode_ == Ao3LibraryMode::REPOSITORY) {
+      renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 12,
+                                "No archived fics yet.");
     } else {
       renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 12,
                                 "No AO3 books indexed yet.");
@@ -771,31 +786,40 @@ void Ao3LibraryActivity::renderLibrary(RenderLock& lock) {
                                   ? "Open a book to recreate it."
                                   : "Press SIDE UP to reindex bookmarks.");
   } else {
+    if (readOnlyIndex_) {
+      char warning[80];
+      snprintf(warning, sizeof(warning), "Read-only: showing up to %u of %u records",
+               static_cast<unsigned>(MAX_LIBRARY_BOOKS),
+               static_cast<unsigned>(totalIndexRecords_));
+      renderer.drawCenteredText(SMALL_FONT_ID, 51, warning);
+    }
     const int startIdx = (selectorIndex / 3) * 3;
     const int endIdx = std::min(startIdx + 3, static_cast<int>(viewEntries.size()));
 
     const auto& metrics = UITheme::getInstance().getMetrics();
-    const int topPad = 18;
 
-    const int contentEnd = renderer.getScreenHeight() - metrics.buttonHintsHeight;
-    const int entrySlot = (contentEnd - (42 + topPad)) / 3;
-    const int contentStart = 48 + topPad;
-    entrySlotPx_ = entrySlot;  // recorded for touch hit-testing in loop()
-    contentStartPx_ = contentStart;
+    const int contentTop = 48;
+    const int bottomReserve = (metrics.buttonHintsHeight > 0)
+                                  ? metrics.buttonHintsHeight
+                                  : (mappedInput.hasTouch() ? 48 : kBottomArrowRaise);
+    const int contentEnd = renderer.getScreenHeight() - bottomReserve;
+    cardLayout_ = Ao3CardListLayout::compute(renderer, contentTop, contentEnd);
 
     const int currentPage = static_cast<int>(selectorIndex) / 3;
     if (currentPage != cachedPage) {
       loadPageCache(currentPage);
     }
 
-    int y = contentStart;
     for (int i = startIdx; i < endIdx; i++) {
+      const int slot = i - startIdx;
       const bool selected = (i == static_cast<int>(selectorIndex)) &&
                             (screenState == ScreenState::LIBRARY) && !filterPanel.isOpen();
-      renderEntry(lock, y, viewEntries[i], i - startIdx, selected);
-      y += entrySlot;
+      Ao3CardRenderer::renderCard(renderer, lock, cardLayout_.entryTop[slot], viewEntries[i],
+                                  pageCache[slot], pageCacheStatus[slot], wrappedSummary[slot],
+                                  selected, pageCacheMarkedPosition[slot]);
       if (i < endIdx - 1) {
-        renderer.drawLine(15, y - topPad, renderer.getScreenWidth() - 15, y - topPad);
+        const int divY = contentTop + (slot + 1) * cardLayout_.entrySlot;
+        renderer.drawLine(15, divY, renderer.getScreenWidth() - 15, divY);
       }
     }
   }
@@ -808,17 +832,39 @@ void Ao3LibraryActivity::renderLibrary(RenderLock& lock) {
                                                   tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
-  // Triangle indicator: Show 'Up' triangle when Manage Panel is closed
+  // Bottom Manage bar (touch) or 'Up' triangle indicator (buttons) when Manage Panel is closed
   if (screenState != ScreenState::MANAGE_PANEL) {
     const auto& metrics = UITheme::getInstance().getMetrics();
-    const int tx = renderer.getScreenWidth() - 26;
-    const int hintsY = bottomArrowBaseY(renderer.getScreenHeight(), metrics.buttonHintsHeight);
-    const int ty = hintsY + metrics.buttonHintsHeight / 2;
+    if (mappedInput.hasTouch()) {
+      const int barH = 48;
+      const int barTop = renderer.getScreenHeight() - barH;
+      renderer.drawLine(0, barTop, renderer.getScreenWidth() - 1, barTop);
 
-    // ▲ pointing up
-    const int xPts[] = {tx + 6, tx, tx + 12};
-    const int yPts[] = {ty - 5, ty + 5, ty + 5};
-    renderer.fillPolygon(xPts, yPts, 3, Black);
+      const char* touchManageLabel = "Manage";
+      const int textW = renderer.getTextWidth(SMALL_FONT_ID, touchManageLabel);
+      const int triW = 12;
+      const int gap = 10;
+      const int totalW = textW + gap + triW;
+      const int startX = (renderer.getScreenWidth() - totalW) / 2;
+      const int centerY = barTop + barH / 2;
+
+      const int labelY = centerY - renderer.getLineHeight(SMALL_FONT_ID) / 2;
+      renderer.drawText(SMALL_FONT_ID, startX, labelY, touchManageLabel);
+
+      const int tx = startX + textW + gap;
+      const int xPts[] = {tx + 6, tx, tx + 12};
+      const int yPts[] = {centerY - 5, centerY + 5, centerY + 5};
+      renderer.fillPolygon(xPts, yPts, 3, Black);
+    } else {
+      const int tx = renderer.getScreenWidth() - 26;
+      const int hintsY = bottomArrowBaseY(renderer.getScreenHeight(), metrics.buttonHintsHeight);
+      const int ty = hintsY + metrics.buttonHintsHeight / 2;
+
+      // ▲ pointing up
+      const int xPts[] = {tx + 6, tx, tx + 12};
+      const int yPts[] = {ty - 5, ty + 5, ty + 5};
+      renderer.fillPolygon(xPts, yPts, 3, Black);
+    }
   }
 }
 
@@ -846,22 +892,28 @@ void Ao3LibraryActivity::renderManagePanel() {
   }
 
   // Panel header
-  const char* panelTitle =
-      (mode_ == Ao3LibraryMode::BOOKMARKS) ? "Manage Bookmarks" : "Manage AO3 Library";
+  const char* panelTitle = mode_ == Ao3LibraryMode::BOOKMARKS
+                               ? "Manage Bookmarks"
+                               : (mode_ == Ao3LibraryMode::REPOSITORY
+                                      ? "AO3 Repository"
+                                      : "Manage AO3 Library");
   renderer.drawText(UI_12_FONT_ID, margin + 12, panelY + 22, panelTitle, true, EpdFontFamily::BOLD);
 
   // Row definitions
   const char* rowLabels[2] = {
-      (mode_ == Ao3LibraryMode::BOOKMARKS) ? "Index Bookmarks" : "Index New Books", "Settings"};
-  const char* rowDescs[2] = {(mode_ == Ao3LibraryMode::BOOKMARKS)
-                                 ? "Scan bookmarks folder for unindexed epubs"
-                                 : "Scan AO3 folder & find unindexed epubs",
-                             "Set AO3 folder & Filter mode"};
+      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" : "Refresh Updated EPUBs",
+      "Settings"};
+  const char* rowDescs[2] = {
+      mode_ == Ao3LibraryMode::REGULAR
+          ? "Scan AO3 folder & find unindexed epubs"
+          : "Refresh changed metadata without moving books",
+      "Set AO3 folder & Filter mode"};
 
   const int firstRowY = panelY + 62;
   for (int i = 0; i < 2; i++) {
     const int rowY = firstRowY + i * (rowHeight + rowGap);
-    const bool sel = (managePanelRowIndex == i);
+    const bool enabled = i == 0 || mode_ == Ao3LibraryMode::REGULAR;
+    const bool sel = enabled && managePanelRowIndex == i;
 
     if (sel) {
       renderer.fillRoundedRect(margin, rowY, screenWidth - 2 * margin, rowHeight, 6, true, true,
@@ -870,6 +922,11 @@ void Ao3LibraryActivity::renderManagePanel() {
 
     renderer.drawText(UI_10_FONT_ID, margin + 12, rowY + 4, rowLabels[i], true);
     renderer.drawText(SMALL_FONT_ID, margin + 12, rowY + 26, rowDescs[i]);
+    if (!enabled) {
+      for (int py = rowY; py < rowY + rowHeight; ++py)
+        for (int px = margin; px < screenWidth - margin; ++px)
+          if ((px + py) % 2 == 0) renderer.drawPixel(px, py, false);
+    }
   }
 
   // Button hints override for the panel
@@ -877,8 +934,8 @@ void Ao3LibraryActivity::renderManagePanel() {
       mappedInput.mapLabels(tr(STR_BACK), "Select", tr(STR_DIR_UP), tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
 
-  // Manage panel triangle indicator — in button hints bar, same X as header triangle
-  {
+  // Manage panel triangle indicator — in button hints bar on button devices, same X as header triangle
+  if (!mappedInput.hasTouch()) {
     const int tx = renderer.getScreenWidth() - 26;
     const int hintsY = bottomArrowBaseY(renderer.getScreenHeight(), metrics.buttonHintsHeight);
     const int ty = hintsY + metrics.buttonHintsHeight / 2;
@@ -892,254 +949,13 @@ void Ao3LibraryActivity::renderManagePanel() {
 }
 
 // ---------------------------------------------------------------------------
-//  renderEntry
-// ---------------------------------------------------------------------------
-
-void Ao3LibraryActivity::renderEntry(RenderLock& lock, int y, const ViewEntry& ve, int cacheSlot,
-                                     bool selected) {
-  const int margin = 20;
-  const int selectionHeight = 56;
-  const int squareSize = selectionHeight;
-  const int textX = margin + squareSize + 15;
-
-  if (selected) {
-    renderer.fillRoundedRect(textX - 8, y - 3, renderer.getScreenWidth() - textX - 15,
-                             selectionHeight + 6, 8, LightGray);
-  }
-
-  const Ao3LibraryMetadata& meta = pageCache[cacheSlot];
-  const bool metaLoaded = meta.isValid();
-
-  const char rating = metaLoaded ? meta.rating : '-';
-  const char warning = metaLoaded ? meta.warning : 0;
-  const bool completed = metaLoaded ? (bool)meta.isCompleted : false;
-
-  drawAo3Square(lock, margin, y, squareSize, rating, warning, completed,
-                pageCacheStatus[cacheSlot], pageCacheMarkedPosition[cacheSlot]);
-
-  std::string title =
-      metaLoaded && meta.title[0] ? std::string(meta.title) : std::string(ve.title);
-  std::string authorText =
-      metaLoaded && meta.author[0] ? std::string(meta.author) : std::string(ve.authorKey);
-
-  if (metaLoaded && meta.seriesName[0] != 0) {
-    if (authorText.length() > 11) {
-      authorText = authorText.substr(0, 11) + ".";
-    }
-    char seriesBuf[256];
-    if (meta.seriesPart > 0) {
-      sprintf(seriesBuf, " \xE2\x80\xA2 %d of %s", meta.seriesPart, meta.seriesName);
-    } else {
-      sprintf(seriesBuf, " \xE2\x80\xA2 %s", meta.seriesName);
-    }
-    authorText += seriesBuf;
-  }
-
-  const int maxTextWidth = renderer.getScreenWidth() - textX - 25;
-
-  auto truncateToFit = [&](std::string& text, int fontId, EpdFontFamily::Style style) {
-    if (renderer.getTextWidth(fontId, text.c_str(), style) > maxTextWidth) {
-      while (!text.empty() &&
-             renderer.getTextWidth(fontId, (text + "..").c_str(), style) > maxTextWidth) {
-        while (!text.empty()) {
-          const char c = text.back();
-          text.pop_back();
-          if ((c & 0xC0) != 0x80) break;
-        }
-      }
-      text += "..";
-    }
-  };
-
-  truncateToFit(title, UI_12_FONT_ID, EpdFontFamily::BOLD);
-  truncateToFit(authorText, UI_10_FONT_ID, EpdFontFamily::REGULAR);
-
-  renderer.drawText(UI_12_FONT_ID, textX, y + 6, title.c_str(), true, EpdFontFamily::BOLD);
-  renderer.drawText(UI_10_FONT_ID, textX, y + 32, authorText.c_str());
-
-  if (metaLoaded) {
-    int blockY = y + selectionHeight + 12;
-
-    // Tags
-    int tagX = margin;
-    for (int j = 0; j < 4; j++) {
-      if (meta.tags[j][0] == 0) break;
-      const int tagW = renderer.getTextWidth(SMALL_FONT_ID, meta.tags[j]) + 16;
-      if (tagX + tagW > renderer.getScreenWidth() - margin) break;
-      renderer.drawRoundedRect(tagX, blockY, tagW, 20, 1, 6, true);
-      renderer.drawText(SMALL_FONT_ID, tagX + 8, blockY - 2, meta.tags[j]);
-      tagX += tagW + 8;
-    }
-    blockY += 28;
-
-    for (const auto& line : wrappedSummary[cacheSlot]) {
-      renderer.drawText(SMALL_FONT_ID, margin, blockY, line.c_str());
-      blockY += 20;
-    }
-    blockY += 10;
-
-    char metaBuf[128];
-    if (meta.updatedDate[0] != '\0') {
-      sprintf(metaBuf, "Chapters: %d   Words: %lu   Updated: %s", meta.chapterCount,
-              (unsigned long)meta.wordCount, meta.updatedDate);
-    } else {
-      sprintf(metaBuf, "Chapters: %d   Words: %lu", meta.chapterCount,
-              (unsigned long)meta.wordCount);
-    }
-    renderer.drawText(SMALL_FONT_ID, margin, blockY, metaBuf);
-  }
-}
-
-// ---------------------------------------------------------------------------
-//  drawAo3Square
-// ---------------------------------------------------------------------------
-
-void Ao3LibraryActivity::drawAo3Square(RenderLock& lock, int x, int y, int s, char rating,
-                                       char warning, bool completed, BookStatus status,
-                                       int markedPosition) {
-  const int h = s / 2;
-
-  renderSymbol(x + 1, y + 1, h - 1, rating, true, false, false, false, -1);
-  renderStatusSymbol(x + h + 1, y + 1, h - 1, status, false, true, false, false, -1,
-                     markedPosition);
-  renderWarningSymbol(x + 1, y + h + 1, h - 1, warning, false, false, true, false, -2);
-  renderCompletionSymbol(x + h + 1, y + h + 1, h - 1, completed, false, false, false, true, -2);
-
-  renderer.drawRoundedRect(x, y, s, s, 1, 6, true);
-  renderer.drawLine(x + 1, y + h, x + s - 1, y + h);
-  renderer.drawLine(x + h, y + 1, x + h, y + s - 1);
-}
-
-// ---------------------------------------------------------------------------
-//  Symbol Renderers
-// ---------------------------------------------------------------------------
-
-void Ao3LibraryActivity::renderSymbol(int x, int y, int s, char c, bool tl, bool tr, bool bl,
-                                      bool br, int yOffset) {
-  Color bg = White;
-  if (c == 'T') bg = LightGray;
-  if (c == 'M') bg = DarkGray;
-  if (c == 'E') bg = Black;
-  if (bg != White) renderer.fillRoundedRect(x, y, s, s, 6, tl, tr, bl, br, bg);
-  char buf[2] = {c, 0};
-  if (c == '-' || c == 0) buf[0] = '-';
-  const int tw = renderer.getTextWidth(UI_10_FONT_ID, buf);
-  const int th = renderer.getTextHeight(UI_10_FONT_ID);
-  renderer.drawText(UI_10_FONT_ID, x + (s - tw) / 2, y + (s - th) / 2 + yOffset, buf,
-                    (bg == DarkGray || bg == Black) ? false : true);
-}
-
-void Ao3LibraryActivity::renderStatusSymbol(int x, int y, int s, BookStatus status, bool tl,
-                                            bool tr, bool bl, bool br, int yOffset,
-                                            int markedPosition) {
-  if (status == BookStatus::MARKED_FOR_LATER) {
-    if (markedPosition > 0) {
-      char buf[3];
-      snprintf(buf, sizeof(buf), "%d", markedPosition);
-      const int tw = renderer.getTextWidth(UI_10_FONT_ID, buf);
-      const int th = renderer.getTextHeight(UI_10_FONT_ID);
-      renderer.drawText(UI_10_FONT_ID, x + (s - tw) / 2, y + (s - th) / 2 + yOffset, buf, true);
-    }
-    return;
-  }
-
-  // Handle geometric custom renders for chapter status updates
-  if (status == BookStatus::WAITING_FOR_CHAPTER || status == BookStatus::NEW_CHAPTER_AVAILABLE) {
-    // 1. Calculate an upward-pointing triangle centered inside the quadrant
-    int triW = s / 2;
-    int triH = s / 2;
-    int triX = x + (s - triW) / 2;
-    int triY = y + (s - triH) / 2 + yOffset;
-
-    int xPts[] = {triX + triW / 2, triX, triX + triW};
-    int yPts[] = {triY, triY + triH, triY + triH};
-
-    // Draw the black filled triangle (Both statuses get this on a white background)
-    renderer.fillPolygon(xPts, yPts, 3, Black);
-
-    // 2. If a new chapter is available, add the 9x9 circle notification badge
-    if (status == BookStatus::NEW_CHAPTER_AVAILABLE) {
-      int dotW = 11;
-      int dotH = 10;
-      // Positioned with a 1-pixel margin inside the top-right corner radius padding
-      int dotX = x + s - 6;
-      int dotY = y - 3;
-
-      // A corner radius of 4 on a 9x9 square forces a perfect circle primitive
-      renderer.fillRoundedRect(dotX, dotY, dotW, dotH, 4, true, true, true, true, Black);
-    }
-    return;
-  }
-
-  // --- Fallback text rendering for standard statuses (READING, FINISHED, etc.) ---
-  const char* txt = "-";
-  Color bg = White;
-  if (status == BookStatus::READING) {
-    bg = LightGray;
-    txt = "R";
-  }
-  if (status == BookStatus::FINISHED) {
-    bg = Black;
-    txt = "F";
-  }
-
-  if (bg != White) renderer.fillRoundedRect(x, y, s, s, 6, tl, tr, bl, br, bg);
-  const int tw = renderer.getTextWidth(UI_10_FONT_ID, txt);
-  const int th = renderer.getTextHeight(UI_10_FONT_ID);
-  renderer.drawText(UI_10_FONT_ID, x + (s - tw) / 2, y + (s - th) / 2 + yOffset, txt,
-                    (bg == Black) ? false : true);
-}
-
-void Ao3LibraryActivity::renderWarningSymbol(int x, int y, int s, char warning, bool tl, bool tr,
-                                             bool bl, bool br, int yOffset) {
-  Color bg = White;
-  const char* txt = "-";
-  if (warning == 'B') {
-    bg = DarkGray;
-    txt = "!?";
-  }
-  if (warning == '!') {
-    bg = Black;
-    txt = "!";
-  }
-  if (bg != White) renderer.fillRoundedRect(x, y, s, s, 6, tl, tr, bl, br, bg);
-  const int tw = renderer.getTextWidth(UI_10_FONT_ID, txt);
-  const int th = renderer.getTextHeight(UI_10_FONT_ID);
-  renderer.drawText(UI_10_FONT_ID, x + (s - tw) / 2, y + (s - th) / 2 + yOffset, txt,
-                    (bg == DarkGray || bg == Black) ? false : true);
-}
-
-void Ao3LibraryActivity::renderCompletionSymbol(int x, int y, int s, bool completed, bool tl,
-                                                bool tr, bool bl, bool br, int yOffset) {
-  const Color bg = completed ? LightGray : Black;
-  renderer.fillRoundedRect(x, y, s, s, 6, tl, tr, bl, br, bg);
-
-  if (completed) {
-    // Draw a sharp 3px thick black checkmark using line primitives
-    for (int dy = 0; dy < 4; dy++) {
-      // Left short downward stroke
-      renderer.drawLine(x + 8, y + 14 + yOffset + dy, x + 12, y + 18 + yOffset + dy);
-      // Right long upward stroke
-      renderer.drawLine(x + 12, y + 18 + yOffset + dy, x + 19, y + 11 + yOffset + dy);
-    }
-  } else {
-    // Draw a 4px thick cross (X) using white line primitives
-    // The 5th parameter (4) sets the thickness, and the 6th parameter (false) forces it to draw White
-
-    // Line 1: Top-Left to Bottom-Right
-    renderer.drawLine(x + 7, y + 8 + yOffset, x + 18, y + 18 + yOffset, 4, false);
-
-    // Line 2: Bottom-Left to Top-Right
-    renderer.drawLine(x + 7, y + 18 + yOffset, x + 18, y + 8 + yOffset, 4, false);
-  }
-}
-
-// ---------------------------------------------------------------------------
 //  rebuildViewEntries
 // ---------------------------------------------------------------------------
 
 void Ao3LibraryActivity::rebuildViewEntries() {
   viewEntries.clear();
+  readOnlyIndex_ = false;
+  totalIndexRecords_ = 0;
   const char* indexPath = indexPath_;
 
   if (!Storage.exists(indexPath)) {
@@ -1169,44 +985,64 @@ void Ao3LibraryActivity::rebuildViewEntries() {
     return;
   }
 
-  if (recordCount > MAX_LIBRARY_BOOKS) {
+  const uint64_t requiredSize = static_cast<uint64_t>(INDEX_HEADER_SIZE) +
+                                static_cast<uint64_t>(recordCount) * sizeof(CompactIndexRecord);
+  if (f.fileSize64() < requiredSize) {
     f.close();
     indexState = IndexState::CORRUPT;
     return;
   }
+  totalIndexRecords_ = recordCount;
+  readOnlyIndex_ = recordCount > MAX_LIBRARY_BOOKS;
 
   const FilterHashes filterHashes = filterPanel.prepareForRebuild();
-  const SearchFilter search =
-      SearchFilter::from(filterPanel.activeQuery(), filterPanel.activeSearchScope());
-  viewEntries.reserve(recordCount);
-
-  bool hideFinished = false;
-  {
-    const char* settingsPath = "/.crosspoint/ao3_settings.json";
-    if (Storage.exists(settingsPath)) {
-      String json = Storage.readFile(settingsPath);
-      if (!json.isEmpty()) {
-        JsonDocument doc;
-        if (!deserializeJson(doc, json)) {
-          hideFinished = doc["hideFinished"] | false;
-        }
-      }
-    }
-  }
+  std::vector<SearchFilter> searchFilters;
+  filterPanel.buildSearchFilters(searchFilters);
+  viewEntries.reserve(std::min<uint16_t>(recordCount, MAX_LIBRARY_BOOKS));
 
   CompactIndexRecord rec;
+  // Use index flags for filtering. Resolve old unknown reading categories
+  // once and persist them; never write into over-capacity indexes.
+  const bool needReading = filterHashes.readingStatusMask != 0x07;
+  HalFile update;
   for (uint16_t i = 0; i < recordCount; i++) {
     if (f.read((uint8_t*)&rec, sizeof(rec)) != sizeof(rec)) break;
-    if (rec.flags & 0x01) continue;  // Skip tombstone
-    // Skip finished (never in bookmarks)
-    if (hideFinished && mode_ == Ao3LibraryMode::REGULAR && (rec.flags & 0x02)) continue;
+    if (rec.flags & AO3_FLAG_TOMBSTONE) continue;
+    if (needReading && (rec.flags & AO3_FLAG_READING_CATEGORY_MASK) == AO3_READING_CATEGORY_UNKNOWN) {
+      const std::string progressPath = "/.crosspoint/epub_" + std::to_string(rec.cacheHash) +
+                                       "/progress.bin";
+      HalFile progress;
+      uint8_t data[11] = {};
+      int count = 0;
+      if (Storage.openFileForRead("AO3L", progressPath, progress)) {
+        count = progress.read(data, sizeof(data));
+        progress.close();
+      }
+      BookStatus status = (rec.flags & AO3_FLAG_FINISHED) ? BookStatus::FINISHED : BookStatus::START;
+      if (count == 7) status = static_cast<BookStatus>(data[6]);
+      else if (count == 11) status = static_cast<BookStatus>(data[10]);
+      uint8_t category = AO3_READING_CATEGORY_UNREAD;
+      if (status == BookStatus::FINISHED) category = AO3_READING_CATEGORY_FINISHED;
+      else if (status == BookStatus::READING || status == BookStatus::WAITING_FOR_CHAPTER ||
+               status == BookStatus::NEW_CHAPTER_AVAILABLE) category = AO3_READING_CATEGORY_READING;
+      rec.flags = (rec.flags & ~AO3_FLAG_READING_CATEGORY_MASK) | category;
+      // Open the writable handle only if an older record needs upgrading.
+      // Keep the index read stream independent of the write offset.
+      if (!readOnlyIndex_) {
+        if (!update) update = Storage.open(indexPath, O_RDWR);
+        if (update && update.seek(offsetOf(i))) update.write(&rec, sizeof(rec));
+      }
+    }
     ViewEntry v = buildViewEntry(rec);
-    if (filterPanel.passesFilter(v, filterHashes) && (!search.active() || search.matches(rec))) {
+    if (filterPanel.passesFilter(v, filterHashes) &&
+        filterPanel.matchesSearch(rec, searchFilters) &&
+        viewEntries.size() < MAX_LIBRARY_BOOKS) {
       viewEntries.push_back(v);
     }
     yield();
   }
   f.close();
+  if (update) update.close();
 
   filterPanel.sortEntries(viewEntries);
   indexState = IndexState::OK;

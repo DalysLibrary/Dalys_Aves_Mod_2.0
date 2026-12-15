@@ -1,6 +1,8 @@
 #include "Ao3FilterPanel.h"
+#include "../../Ao3TagTextSearch.h"
 
 #include <ArduinoJson.h>
+#include <FreeInkUIIcon.h>
 #include <HalStorage.h>
 #include <I18n.h>
 #include <algorithm>
@@ -11,17 +13,24 @@
 
 #include "../../Ao3SavedSearchStore.h"
 #include "../../Ao3TagMergeStore.h"
+#include "../../components/UIScale.h"
 #include "../../components/UITheme.h"
 #include "../../components/icons/Ao3SearchBarIcons.h"
 #include "../../components/icons/search24.h"
 #include "../../fontIds.h"
 
 constexpr Ao3FilterPanel::PanelRow Ao3FilterPanel::kRows[Ao3FilterPanel::kRowCount];
+constexpr Ao3FilterPanel::PanelRow Ao3FilterPanel::kTouchRows[Ao3FilterPanel::kRowCount];
+
+namespace {
+constexpr freeink::Icon kSearch24Icon = {24, 24, 11, Search24IconBits};
+}  // namespace
 
 void Ao3FilterPanel::configure(FilterMode mode, const std::string& ao3Folder) {
   filterMode_ = mode;
   ao3Folder_ = ao3Folder;
   allowedHashes_.clear();
+  allowedHashesBuilt_ = false;
   if (filterMode_ != FilterMode::FOLDER_TREE) {
     folderTreeFandom_.clear();
     folderTreeRelationship_.clear();
@@ -31,18 +40,25 @@ void Ao3FilterPanel::configure(FilterMode mode, const std::string& ao3Folder) {
 void Ao3FilterPanel::open() {
   state_ = State::OVERLAY;
   pendingState_ = activeState_;
+  pendingSavedSearches_ = activeSavedSearches_;
   overlayRowIndex_ = kRowFandom;
   barFocus_ = BarFocus::None;
   chipIndex_ = pendingState_.searchIn % kChipCount;
   skipNextConfirmRelease_ = false;
+  pendingTouchOutcome_ = LoopOutcome::NONE;
   isSearchSaved_ = (pendingState_.query[0] != '\0') &&
                    Ao3SavedSearchStore::contains(pendingState_.query, pendingState_.searchIn);
+  setupOverlayUi();
 }
 
 void Ao3FilterPanel::onBar() {
   overlayRowIndex_ = kRowSearch;
   chipIndex_ = pendingState_.searchIn % kChipCount;
-  barFocus_ = (pendingState_.query[0] != '\0') ? BarFocus::Clear : BarFocus::Chips;
+  if (isMultiSearchPending()) {
+    barFocus_ = BarFocus::Clear;
+  } else {
+    barFocus_ = (pendingState_.query[0] != '\0') ? BarFocus::Clear : BarFocus::Chips;
+  }
 }
 
 void Ao3FilterPanel::onChip(int scope) {
@@ -50,20 +66,52 @@ void Ao3FilterPanel::onChip(int scope) {
 }
 
 void Ao3FilterPanel::onSave() {
-  if (pendingState_.query[0] == '\0') return;
+  if (isMultiSearchPending() || pendingState_.query[0] == '\0') return;
   isSearchSaved_ = Ao3SavedSearchStore::toggle(pendingState_.query, pendingState_.searchIn);
+  pendingSavedSearches_.clear();
+  if (isSearchSaved_) {
+    SavedSearchEntry cur;
+    strncpy(cur.query, pendingState_.query, sizeof(cur.query) - 1);
+    cur.query[sizeof(cur.query) - 1] = '\0';
+    cur.scope = pendingState_.searchIn % kChipCount;
+    pendingSavedSearches_.push_back(cur);
+  }
 }
 
 void Ao3FilterPanel::onClear() {
   pendingState_.query[0] = '\0';
   pendingState_.searchIn = 0;
+  pendingSavedSearches_.clear();
   chipIndex_ = 0;
   isSearchSaved_ = false;
   overlayRowIndex_ = kRowSearch;
   barFocus_ = BarFocus::None;
 }
 
+void Ao3FilterPanel::onClearAll() {
+  memset(pendingState_.fandom, 0, sizeof(pendingState_.fandom));
+  memset(pendingState_.relationship, 0, sizeof(pendingState_.relationship));
+  pendingState_.relationshipNoneOnly = false;
+  pendingState_.explicitFilter = 0;
+  pendingState_.statusMask = 0x07;
+  pendingState_.readingStatusMask = 0x07;
+  if (filterMode_ == FilterMode::FOLDER_TREE) {
+    folderTreeFandom_.clear();
+    folderTreeRelationship_.clear();
+  }
+  memset(pendingState_.query, 0, sizeof(pendingState_.query));
+  pendingState_.searchIn = 0;
+  pendingSavedSearches_.clear();
+  chipIndex_ = 0;
+  isSearchSaved_ = false;
+  barFocus_ = BarFocus::None;
+  if (isRowDisabled(overlayRowIndex_)) {
+    overlayRowIndex_ = kRowFandom;
+  }
+}
+
 void Ao3FilterPanel::applySearchInput(const std::string& text, int scope) {
+  pendingSavedSearches_.clear();
   if (library::fold(text).empty()) {
     pendingState_.query[0] = '\0';
     pendingState_.searchIn = 0;
@@ -74,6 +122,13 @@ void Ao3FilterPanel::applySearchInput(const std::string& text, int scope) {
   pendingState_.query[sizeof(pendingState_.query) - 1] = '\0';
   pendingState_.searchIn = static_cast<uint8_t>(scope % kChipCount);
   isSearchSaved_ = Ao3SavedSearchStore::contains(pendingState_.query, pendingState_.searchIn);
+  if (isSearchSaved_) {
+    SavedSearchEntry cur;
+    strncpy(cur.query, pendingState_.query, sizeof(cur.query) - 1);
+    cur.query[sizeof(cur.query) - 1] = '\0';
+    cur.scope = pendingState_.searchIn;
+    pendingSavedSearches_.push_back(cur);
+  }
 }
 
 void Ao3FilterPanel::focusBar() {
@@ -106,17 +161,36 @@ void Ao3FilterPanel::resetFilter() {
   activeState_.searchIn = 0;
   activeState_.explicitFilter = 0;
   activeState_.statusMask = 0x07;
+  activeState_.readingStatusMask = 0x07;
+  activeSavedSearches_.clear();
+  pendingSavedSearches_.clear();
   folderTreeFandom_.clear();
   folderTreeRelationship_.clear();
   allowedHashes_.clear();
+  allowedHashesBuilt_ = false;
+  searchCacheKey_.clear();
+  tagAllHashes_.clear();
+  tagOnlyHashes_.clear();
   saveState();
 }
 
 void Ao3FilterPanel::freeMemory() {
+  allowedHashesBuilt_ = false;
+  searchCacheKey_.clear();
+  searchTsvSize_ = 0;
+  searchTsvTime_ = 0;
   allowedHashes_.clear();
   allowedHashes_.shrink_to_fit();
+  tagAllHashes_.clear();
+  tagAllHashes_.shrink_to_fit();
+  tagOnlyHashes_.clear();
+  tagOnlyHashes_.shrink_to_fit();
   pickerItems_.clear();
   pickerItems_.shrink_to_fit();
+  pendingSavedSearches_.clear();
+  pendingSavedSearches_.shrink_to_fit();
+  activeSavedSearches_.clear();
+  activeSavedSearches_.shrink_to_fit();
 }
 
 // ---------------------------------------------------------------------------
@@ -131,6 +205,7 @@ void Ao3FilterPanel::loadState() {
   activeState_.searchIn = 0;
   activeState_.explicitFilter = 0;
   activeState_.statusMask = 0x07;
+  activeState_.readingStatusMask = 0x07;
   // Bookmarks default to newest-bookmarked first; the regular library stays alphabetical.
   const bool bookmarks = (mode_ == Ao3LibraryMode::BOOKMARKS);
   activeState_.sortMode = bookmarks ? SortMode::DATE_ADDED : SortMode::ALPHABETIC;
@@ -152,6 +227,12 @@ void Ao3FilterPanel::loadState() {
   if (activeState_.explicitFilter > 2) activeState_.explicitFilter = 0;
   const uint8_t savedStatus = doc["statusMask"] | 0x07;
   activeState_.statusMask = (savedStatus & 0x07) ? (savedStatus & 0x07) : 0x07;
+  if (doc["readingStatusMask"].is<uint8_t>()) {
+    const uint8_t readingMask = doc["readingStatusMask"] | 0x07;
+    activeState_.readingStatusMask = (readingMask & 0x07) ? (readingMask & 0x07) : 0x07;
+  } else {
+    activeState_.readingStatusMask = (doc["showFinished"] | true) ? 0x07 : 0x03;
+  }
   activeState_.sortMode = static_cast<SortMode>(doc["sortMode"] | 0);
   activeState_.ascending = doc["ascending"] | true;
 
@@ -189,6 +270,7 @@ void Ao3FilterPanel::saveState() const {
   doc["relationshipNoneOnly"] = activeState_.relationshipNoneOnly;
   doc["explicitFilter"] = activeState_.explicitFilter;
   doc["statusMask"] = activeState_.statusMask;
+  doc["readingStatusMask"] = activeState_.readingStatusMask;
   doc["sortMode"] = static_cast<uint8_t>(activeState_.sortMode);
   doc["ascending"] = activeState_.ascending;
   doc["filterMode"] = static_cast<uint8_t>(filterMode_);
@@ -208,6 +290,7 @@ void Ao3FilterPanel::saveState() const {
 
 void Ao3FilterPanel::buildAllowedHashes(const std::string& scanPath, int maxDepth) {
   allowedHashes_.clear();
+  allowedHashesBuilt_ = true;
 
   std::function<void(const std::string&, int)> scanRecursive = [&](const std::string& dirPath,
                                                                    int currentDepth) {
@@ -251,8 +334,61 @@ void Ao3FilterPanel::buildAllowedHashes(const std::string& scanPath, int maxDept
   std::sort(allowedHashes_.begin(), allowedHashes_.end());
 }
 
+void Ao3FilterPanel::buildSearchFilters(std::vector<SearchFilter>& out) const {
+  out.clear();
+  if (!activeSavedSearches_.empty()) {
+    out.reserve(activeSavedSearches_.size());
+    for (const auto& entry : activeSavedSearches_) {
+      SearchFilter sf = SearchFilter::from(entry.query, entry.scope);
+      if (sf.active()) {
+        out.push_back(std::move(sf));
+      }
+    }
+  } else if (activeState_.query[0] != '\0') {
+    SearchFilter sf = SearchFilter::from(activeState_.query, activeState_.searchIn);
+    if (sf.active()) {
+      out.push_back(std::move(sf));
+    }
+  }
+}
+
 FilterHashes Ao3FilterPanel::prepareForRebuild() {
-  if (filterMode_ == FilterMode::FOLDER_TREE && allowedHashes_.empty() && !ao3Folder_.empty()) {
+  std::vector<SearchFilter> filters;
+  buildSearchFilters(filters);
+  // Reuse TSV hit lists across status/rating/sort changes. Invalidate if the
+  // query/scope list or the underlying SD file's size/mtime has changed.
+  std::string queryKey;
+  for (const auto& filter : filters) {
+    queryKey.push_back(static_cast<char>(filter.fields));
+    queryKey += filter.needle;
+    queryKey.push_back('\0');
+  }
+  uint64_t tsvSize = 0;
+  uint32_t tsvTime = 0;
+  if (!queryKey.empty()) {
+    HalFile tsv;
+    if (Storage.openFileForRead("AO3F", Ao3TagTextSearch::PATH, tsv)) {
+      tsvSize = tsv.fileSize64();
+      tsvTime = tsv.modificationTime();
+      tsv.close();
+    }
+  }
+  if (searchCacheKey_ != queryKey || searchTsvSize_ != tsvSize || searchTsvTime_ != tsvTime) {
+    tagAllHashes_.clear();
+    tagOnlyHashes_.clear();
+    searchCacheKey_ = queryKey;
+    searchTsvSize_ = tsvSize;
+    searchTsvTime_ = tsvTime;
+    for (const auto& filter : filters) {
+      if (!filter.active()) continue;
+      if (filter.fields == SEARCH_ALL) {
+        Ao3TagTextSearch::collectMatches(filter.needle, tagAllHashes_);
+      } else if (filter.fields == SEARCH_TAGS) {
+        Ao3TagTextSearch::collectMatches(filter.needle, tagOnlyHashes_);
+      }
+    }
+  }
+  if (filterMode_ == FilterMode::FOLDER_TREE && !allowedHashesBuilt_ && !ao3Folder_.empty()) {
     if (activeState_.fandom[0] != '\0') {
       std::string scanPath = ao3Folder_;
       if (scanPath.back() != '/') scanPath += "/";
@@ -301,10 +437,61 @@ bool Ao3FilterPanel::passesFilter(const ViewEntry& v, const FilterHashes& h) con
     if (!(h.statusMask & entryBit)) return false;
   }
 
+  if (h.readingStatusMask != 0x07) {
+    // Modern index records cache the category. Legacy records are backfilled
+    // once by Ao3LibraryActivity while scanning the index, never inside a
+    // predicate (which would otherwise open a sidecar for every comparison).
+    const uint8_t category = v.flags & AO3_FLAG_READING_CATEGORY_MASK;
+    const uint8_t bit = category == AO3_READING_CATEGORY_FINISHED
+                            ? 0x04
+                            : (category == AO3_READING_CATEGORY_READING ? 0x02 : 0x01);
+    if (!(h.readingStatusMask & bit)) return false;
+  }
+
   return true;
 }
 
-void Ao3FilterPanel::sortEntries(std::vector<ViewEntry>& entries) const {
+bool Ao3FilterPanel::matchesSearch(const CompactIndexRecord& rec,
+                                   const std::vector<SearchFilter>& filters) const {
+  bool hasAll = false, matchedAll = false;
+  bool hasTitle = false, matchedTitle = false;
+  bool hasAuthor = false, matchedAuthor = false;
+  bool hasSeries = false, matchedSeries = false;
+  bool hasTags = false, matchedTags = false;
+  const bool allTagMatch = std::binary_search(tagAllHashes_.begin(), tagAllHashes_.end(), rec.cacheHash);
+  const bool tagOnlyMatch = std::binary_search(tagOnlyHashes_.begin(), tagOnlyHashes_.end(), rec.cacheHash);
+  for (const auto& filter : filters) {
+    if (!filter.active()) continue;
+    switch (filter.fields) {
+      case SEARCH_ALL:
+        hasAll = true;
+        if (filter.matches(rec) || allTagMatch) matchedAll = true;
+        break;
+      case SEARCH_TITLE:
+        hasTitle = true;
+        if (filter.matches(rec)) matchedTitle = true;
+        break;
+      case SEARCH_AUTHOR:
+        hasAuthor = true;
+        if (filter.matches(rec)) matchedAuthor = true;
+        break;
+      case SEARCH_SERIES:
+        hasSeries = true;
+        if (filter.matches(rec)) matchedSeries = true;
+        break;
+      case SEARCH_TAGS:
+        hasTags = true;
+        if (tagOnlyMatch) matchedTags = true;
+        break;
+    }
+  }
+  return (!hasAll || matchedAll) && (!hasTitle || matchedTitle) &&
+         (!hasAuthor || matchedAuthor) && (!hasSeries || matchedSeries) &&
+         (!hasTags || matchedTags);
+}
+
+void Ao3FilterPanel::sortEntries(
+    std::vector<ViewEntry, PsramAllocator<ViewEntry>>& entries) const {
   switch (activeState_.sortMode) {
     case SortMode::ALPHABETIC:
       std::sort(entries.begin(), entries.end(), [&](const ViewEntry& a, const ViewEntry& b) {
@@ -417,9 +604,13 @@ Ao3FilterPanel::LoopOutcome Ao3FilterPanel::loop() {
       if (overlayRowIndex_ == kRowSearch && barFocus_ == BarFocus::Chips) {
         chipIndex_ = static_cast<uint8_t>((chipIndex_ + 1) % kChipCount);
       } else if (overlayRowIndex_ == kRowSearch && barFocus_ != BarFocus::None) {
-        if (barFocus_ == BarFocus::Query) barFocus_ = BarFocus::Save;
-        else if (barFocus_ == BarFocus::Save) barFocus_ = BarFocus::Clear;
-        else barFocus_ = BarFocus::Query;
+        if (isMultiSearchPending()) {
+          barFocus_ = (barFocus_ == BarFocus::Query) ? BarFocus::Clear : BarFocus::Query;
+        } else {
+          if (barFocus_ == BarFocus::Query) barFocus_ = BarFocus::Save;
+          else if (barFocus_ == BarFocus::Save) barFocus_ = BarFocus::Clear;
+          else barFocus_ = BarFocus::Query;
+        }
       } else if (mappedInput_.getHeldTime() >= 500) {
         overlayRowIndex_ = kRowConfirm;
       } else {
@@ -433,9 +624,13 @@ Ao3FilterPanel::LoopOutcome Ao3FilterPanel::loop() {
       if (overlayRowIndex_ == kRowSearch && barFocus_ == BarFocus::Chips) {
         chipIndex_ = static_cast<uint8_t>((chipIndex_ + kChipCount - 1) % kChipCount);
       } else if (overlayRowIndex_ == kRowSearch && barFocus_ != BarFocus::None) {
-        if (barFocus_ == BarFocus::Query) barFocus_ = BarFocus::Clear;
-        else if (barFocus_ == BarFocus::Clear) barFocus_ = BarFocus::Save;
-        else barFocus_ = BarFocus::Query;
+        if (isMultiSearchPending()) {
+          barFocus_ = (barFocus_ == BarFocus::Query) ? BarFocus::Clear : BarFocus::Query;
+        } else {
+          if (barFocus_ == BarFocus::Query) barFocus_ = BarFocus::Clear;
+          else if (barFocus_ == BarFocus::Clear) barFocus_ = BarFocus::Save;
+          else barFocus_ = BarFocus::Query;
+        }
       } else if (mappedInput_.getHeldTime() >= 500) {
         overlayRowIndex_ = kRowConfirm;
       } else {
@@ -445,231 +640,15 @@ Ao3FilterPanel::LoopOutcome Ao3FilterPanel::loop() {
       return LoopOutcome::HANDLED;
     }
 
-    bool executeFilterAction = mappedInput_.wasReleased(MappedInputManager::Button::Confirm);
-    int tx = 0, ty = 0;
-
-    if (mappedInput_.wasScreenTapped(tx, ty)) {
-      if (ty < kOverlayTopY || ty > kOverlayTopY + overlayHeight()) {
-        barFocus_ = BarFocus::None;
-        state_ = State::CLOSED;
-        hostActivity_.requestUpdate(true);
-        return LoopOutcome::HANDLED;
-      }
-      const int hitRow = rowAt(ty);
-      if (hitRow == kRowSearch) {
-        if (pendingState_.query[0] != '\0') {
-          overlayRowIndex_ = kRowSearch;
-          const BarFocus zone = barZoneAt(tx, renderer_.getScreenWidth());
-          if (zone == BarFocus::Clear) {
-            onClear();
-          } else if (zone == BarFocus::Save) {
-            onSave();
-          } else {
-            chipIndex_ = pendingState_.searchIn % kChipCount;
-            return LoopOutcome::OPEN_KEYBOARD;
-          }
-        } else if (overlayRowIndex_ == kRowSearch && barFocus_ == BarFocus::Chips) {
-          const int hitChip = chipAt(tx, renderer_.getScreenWidth());
-          if (hitChip >= 0) {
-            onChip(hitChip);
-            return LoopOutcome::OPEN_KEYBOARD;
-          }
-        } else {
-          onBar();
-        }
-        hostActivity_.requestUpdate(true);
-        return LoopOutcome::HANDLED;
-      }
-      if (hitRow >= 0 && !isRowDisabled(hitRow)) {
-        barFocus_ = BarFocus::None;
-        overlayRowIndex_ = hitRow;
-        if (hitRow == kRowConfirm) {
-          // Force a synchronous render pass so the user sees the button invert
-          hostActivity_.render(RenderLock(hostActivity_));
-        }
-        executeFilterAction = true;
-      }
+    pendingTouchOutcome_ = LoopOutcome::NONE;
+    const auto overlayRoute = uiHost_.routeTouch(mappedInput_);
+    if (overlayRoute) {
+      return (pendingTouchOutcome_ != LoopOutcome::NONE) ? pendingTouchOutcome_
+                                                         : LoopOutcome::HANDLED;
     }
 
-    if (executeFilterAction) {
-      if (overlayRowIndex_ == kRowSearch) {
-        if (barFocus_ == BarFocus::Chips) {
-          onChip(chipIndex_);
-          return LoopOutcome::OPEN_KEYBOARD;
-        } else if (barFocus_ == BarFocus::Query) {
-          chipIndex_ = pendingState_.searchIn % kChipCount;
-          return LoopOutcome::OPEN_KEYBOARD;
-        } else if (barFocus_ == BarFocus::Save) {
-          onSave();
-        } else if (barFocus_ == BarFocus::Clear) {
-          onClear();
-        } else {
-          onBar();
-        }
-      } else if (overlayRowIndex_ == kRowFandom) {
-        // Fandom row: cycle if <= 4 fandoms, open full picker if > 4
-        pickerItems_.clear();
-        pickerItems_.push_back("Any");
-        {
-          std::vector<std::string> fandoms;
-          buildFandomList(fandoms);
-          pickerItems_.reserve(fandoms.size() + 1);
-          for (auto& f : fandoms) pickerItems_.push_back(std::move(f));
-        }
-        if (pickerItems_.size() <= 5) {
-          size_t currentIdx = 0;
-          for (size_t i = 0; i < pickerItems_.size(); i++) {
-            if (filterMode_ == FilterMode::FOLDER_TREE
-                    ? folderTreeFandom_ == pickerItems_[i]
-                    : strcmp(pendingState_.fandom, pickerItems_[i].c_str()) == 0) {
-              currentIdx = i;
-              break;
-            }
-          }
-          currentIdx = (currentIdx + 1) % pickerItems_.size();
-          if (currentIdx == 0) {
-            pendingState_.fandom[0] = '\0';
-            pendingState_.relationship[0] = '\0';
-            pendingState_.relationshipNoneOnly = false;
-            if (filterMode_ == FilterMode::FOLDER_TREE) {
-              folderTreeFandom_.clear();
-              folderTreeRelationship_.clear();
-            }
-          } else {
-            strncpy(pendingState_.fandom, pickerItems_[currentIdx].c_str(), 31);
-            pendingState_.fandom[31] = '\0';
-            pendingState_.relationship[0] = '\0';
-            pendingState_.relationshipNoneOnly = false;
-            if (filterMode_ == FilterMode::FOLDER_TREE) {
-              folderTreeFandom_ = pickerItems_[currentIdx];
-              folderTreeRelationship_.clear();
-            }
-          }
-        } else {
-          int targetIdx = 0;
-          for (size_t i = 0; i < pickerItems_.size(); i++) {
-            if (filterMode_ == FilterMode::FOLDER_TREE
-                    ? folderTreeFandom_ == pickerItems_[i]
-                    : strcmp(pendingState_.fandom, pickerItems_[i].c_str()) == 0) {
-              targetIdx = i;
-              break;
-            }
-          }
-          launchPicker(State::FANDOM_PICKER, targetIdx);
-        }
-      } else if (overlayRowIndex_ == kRowRelationship) {
-        // Relationship row: always opens a list picker if fandom is active
-        if (pendingState_.fandom[0] != '\0') {
-          state_ = State::RELATIONSHIP_PICKER;
-          pickerItems_.clear();
-          pickerItems_.push_back("Any");
-          {
-            std::vector<std::string> rels;
-            buildRelationshipList(
-                (filterMode_ == FilterMode::FOLDER_TREE ? folderTreeFandom_.c_str()
-                                                       : pendingState_.fandom),
-                rels, pickerHasNone_);
-            if (pickerHasNone_) pickerItems_.push_back("None");
-            pickerItems_.reserve(pickerItems_.size() + rels.size());
-            for (auto& r : rels) pickerItems_.push_back(std::move(r));
-          }
-          int targetIdx = 0;
-          if (pendingState_.relationshipNoneOnly) {
-            if (pickerHasNone_) targetIdx = 1;
-          } else if (pendingState_.relationship[0] != '\0') {
-            for (size_t i = 0; i < pickerItems_.size(); i++) {
-              if (filterMode_ == FilterMode::FOLDER_TREE
-                      ? folderTreeRelationship_ == pickerItems_[i]
-                      : strcmp(pendingState_.relationship, pickerItems_[i].c_str()) == 0) {
-                targetIdx = i;
-                break;
-              }
-            }
-          }
-          launchPicker(State::RELATIONSHIP_PICKER, targetIdx);
-        }
-      } else if (overlayRowIndex_ == kRowRatingStatus) {
-        launchRatingStatusPicker();
-      } else if (overlayRowIndex_ == kRowSavedSearches) {
-        const auto& saved = Ao3SavedSearchStore::entries();
-        if (!saved.empty()) {
-          pickerItems_.clear();
-          pickerItems_.reserve(saved.size());
-          int targetIdx = 0;
-          for (size_t i = 0; i < saved.size(); ++i) {
-            pickerItems_.push_back(Ao3SavedSearchStore::formatLabel(saved[i]));
-            if (saved[i].scope == (pendingState_.searchIn % kChipCount) &&
-                strcasecmp(saved[i].query, pendingState_.query) == 0) {
-              targetIdx = static_cast<int>(i);
-            }
-          }
-          launchPicker(State::SAVED_SEARCH_PICKER, targetIdx);
-        }
-      } else if (overlayRowIndex_ == kRowSortBy) {
-        // Sort by cycle: Title -> Author -> Word Count -> Date Added -> Series -> Title
-        switch (pendingState_.sortMode) {
-          case SortMode::ALPHABETIC: pendingState_.sortMode = SortMode::AUTHOR; break;
-          case SortMode::AUTHOR: pendingState_.sortMode = SortMode::WORD_COUNT; break;
-          case SortMode::WORD_COUNT: pendingState_.sortMode = SortMode::DATE_ADDED; break;
-          case SortMode::DATE_ADDED: pendingState_.sortMode = SortMode::SERIES; break;
-          case SortMode::SERIES: pendingState_.sortMode = SortMode::ALPHABETIC; break;
-        }
-      } else if (overlayRowIndex_ == kRowOrder) {
-        // Order cycle
-        pendingState_.ascending = !pendingState_.ascending;
-      } else if (overlayRowIndex_ == kRowConfirm) {
-        // Confirm Button pressed
-        SortFilterState previous = activeState_;
-        activeState_ = pendingState_;
-        state_ = State::CLOSED;
-        saveState();
-
-        if ((activeState_.statusMask & 0x07) == 0) {
-          activeState_.statusMask = 0x07;
-        }
-        const uint8_t prevStatus = (previous.statusMask & 0x07) ? (previous.statusMask & 0x07) : 0x07;
-        const bool ratingStatusChanged =
-            previous.explicitFilter != activeState_.explicitFilter ||
-            prevStatus != activeState_.statusMask;
-
-        const bool fandomChanged =
-            strcmp(previous.fandom, activeState_.fandom) != 0 ||
-            strcmp(previous.relationship, activeState_.relationship) != 0 ||
-            previous.relationshipNoneOnly != activeState_.relationshipNoneOnly;
-
-        const bool searchChanged =
-            strcmp(previous.query, activeState_.query) != 0 ||
-            (activeState_.query[0] != '\0' && previous.searchIn != activeState_.searchIn);
-
-        const bool sortChanged =
-            previous.sortMode != activeState_.sortMode ||
-            previous.ascending != activeState_.ascending;
-
-        if (filterMode_ == FilterMode::FOLDER_TREE && fandomChanged) {
-          allowedHashes_.clear();
-          if (activeState_.fandom[0] != '\0') {
-            std::string scanPath = ao3Folder_;
-            if (scanPath.back() != '/') scanPath += "/";
-            scanPath += folderTreeFandom_;
-            if (activeState_.relationship[0] != '\0') {
-              scanPath += "/";
-              scanPath += folderTreeRelationship_;
-              buildAllowedHashes(scanPath, 0);
-            } else {
-              buildAllowedHashes(scanPath, 1);
-            }
-          } else {
-            if (!ao3Folder_.empty()) buildAllowedHashes(ao3Folder_, 2);
-          }
-        }
-
-        if (fandomChanged || ratingStatusChanged || searchChanged) return LoopOutcome::FILTER_CHANGED;
-        if (sortChanged) return LoopOutcome::SORT_CHANGED;
-        hostActivity_.requestUpdate(true);
-        return LoopOutcome::HANDLED;
-      }
-      hostActivity_.requestUpdate(true);
-      return LoopOutcome::HANDLED;
+    if (mappedInput_.wasReleased(MappedInputManager::Button::Confirm)) {
+      return activateOverlayRow(overlayRowIndex_);
     }
 
     return LoopOutcome::HANDLED;
@@ -755,181 +734,603 @@ Ao3FilterPanel::LoopOutcome Ao3FilterPanel::loop() {
 //  Rendering
 // ---------------------------------------------------------------------------
 
-void Ao3FilterPanel::renderOverlay() {
+void Ao3FilterPanel::configureOverlayFonts() {
+  namespace fui = freeink::ui;
+  uiHost_.uiTarget.setFont(fui::GfxRendererTarget::FONT_SMALL, SMALL_FONT_ID);
+  uiHost_.uiTarget.setFont(fui::GfxRendererTarget::FONT_BODY, UI_10_FONT_ID);
+  uiHost_.uiTarget.setFont(fui::GfxRendererTarget::FONT_TITLE, UI_12_FONT_ID);
+}
+
+void Ao3FilterPanel::restoreScaleFonts() {
+  namespace fui = freeink::ui;
+  const auto spec = uiScaleSpec();
+  uiHost_.uiTarget.setFont(fui::GfxRendererTarget::FONT_SMALL, spec.smallFontId);
+  uiHost_.uiTarget.setFont(fui::GfxRendererTarget::FONT_BODY, spec.bodyFontId);
+  uiHost_.uiTarget.setFont(fui::GfxRendererTarget::FONT_TITLE, spec.titleFontId);
+  uiHost_.uiTarget.setFont(fui::GfxRendererTarget::FONT_LABEL, SMALL_FONT_ID);
+}
+
+void Ao3FilterPanel::setupOverlayUi() {
+  configureOverlayFonts();
+  uiHost_.resetUi();
+  uiHost_.app.on(ACTION_OVERLAY_DISMISS, &Ao3FilterPanel::onOverlayActionTrampoline, this);
+  uiHost_.app.on(ACTION_OVERLAY_ROW, &Ao3FilterPanel::onOverlayActionTrampoline, this);
+  uiHost_.app.on(ACTION_OVERLAY_BAR_ZONE, &Ao3FilterPanel::onOverlayActionTrampoline, this);
+  uiHost_.app.on(ACTION_OVERLAY_CHIP, &Ao3FilterPanel::onOverlayActionTrampoline, this);
+  uiHost_.app.on(ACTION_OVERLAY_CLEAR_ALL, &Ao3FilterPanel::onOverlayActionTrampoline, this);
+  uiHost_.app.setScreen(&Ao3FilterPanel::overlayScreenTrampoline, this);
+}
+
+void Ao3FilterPanel::overlayScreenTrampoline(UiAppHost::UiScreen& screen, void* user) {
+  static_cast<Ao3FilterPanel*>(user)->buildOverlayScreen(screen);
+}
+
+void Ao3FilterPanel::onOverlayActionTrampoline(const freeink::ui::ActionEvent& event, void* user) {
+  auto* self = static_cast<Ao3FilterPanel*>(user);
+  const bool barFocused =
+      (self->overlayRowIndex_ == kRowSearch && self->barFocus_ != BarFocus::None);
+
+  if (event.action == ACTION_OVERLAY_DISMISS) {
+    if (barFocused) {
+      self->barFocus_ = BarFocus::None;
+      self->hostActivity_.requestUpdate(true);
+      return;
+    }
+    self->barFocus_ = BarFocus::None;
+    self->state_ = State::CLOSED;
+    self->hostActivity_.requestUpdate(true);
+    return;
+  }
+  if (event.action == ACTION_OVERLAY_CLEAR_ALL) {
+    if (!self->mappedInput_.hasTouch()) return;
+    if (barFocused) {
+      self->barFocus_ = BarFocus::None;
+      self->hostActivity_.requestUpdate(true);
+      return;
+    }
+    self->onClearAll();
+    self->hostActivity_.requestUpdate(true);
+    return;
+  }
+  if (event.action == ACTION_OVERLAY_CHIP) {
+    self->onChip(event.value);
+    self->pendingTouchOutcome_ = LoopOutcome::OPEN_KEYBOARD;
+    return;
+  }
+  if (event.action == ACTION_OVERLAY_BAR_ZONE) {
+    self->overlayRowIndex_ = kRowSearch;
+    const auto zone = static_cast<BarFocus>(event.value);
+    if (zone == BarFocus::Clear) {
+      self->onClear();
+      self->hostActivity_.requestUpdate(true);
+    } else if (zone == BarFocus::Save) {
+      self->onSave();
+      self->hostActivity_.requestUpdate(true);
+    } else if (zone == BarFocus::Query) {
+      if (self->isMultiSearchPending()) {
+        self->barFocus_ = BarFocus::None;
+        self->launchSavedSearchPicker();
+        self->hostActivity_.requestUpdate(true);
+      } else {
+        self->chipIndex_ = self->pendingState_.searchIn % kChipCount;
+        self->pendingTouchOutcome_ = LoopOutcome::OPEN_KEYBOARD;
+      }
+    }
+    return;
+  }
+  if (event.action == ACTION_OVERLAY_ROW) {
+    const int hitRow = event.value;
+    if (barFocused && hitRow != kRowSearch) {
+      self->barFocus_ = BarFocus::None;
+      self->hostActivity_.requestUpdate(true);
+      return;
+    }
+    if (hitRow == kRowSearch) {
+      self->onBar();
+      self->hostActivity_.requestUpdate(true);
+      return;
+    }
+    if (hitRow >= 0 && !self->isRowDisabled(hitRow)) {
+      self->barFocus_ = BarFocus::None;
+      self->overlayRowIndex_ = hitRow;
+      if (hitRow == kRowConfirm) {
+        self->uiHost_.app.clearTapFlash();
+      }
+      self->pendingTouchOutcome_ = self->activateOverlayRow(hitRow);
+    }
+  }
+}
+
+Ao3FilterPanel::LoopOutcome Ao3FilterPanel::activateOverlayRow(int row) {
+  if (row == kRowSearch) {
+    if (isMultiSearchPending()) {
+      if (barFocus_ == BarFocus::Query) {
+        barFocus_ = BarFocus::None;
+        launchSavedSearchPicker();
+      } else if (barFocus_ == BarFocus::Clear) {
+        onClear();
+      } else {
+        onBar();
+      }
+    } else if (barFocus_ == BarFocus::Chips) {
+      onChip(chipIndex_);
+      return LoopOutcome::OPEN_KEYBOARD;
+    } else if (barFocus_ == BarFocus::Query) {
+      chipIndex_ = pendingState_.searchIn % kChipCount;
+      return LoopOutcome::OPEN_KEYBOARD;
+    } else if (barFocus_ == BarFocus::Save) {
+      onSave();
+    } else if (barFocus_ == BarFocus::Clear) {
+      onClear();
+    } else {
+      onBar();
+    }
+  } else if (row == kRowFandom) {
+    // Fandom row: cycle if <= 4 fandoms, open full picker if > 4
+    pickerItems_.clear();
+    pickerItems_.push_back("Any");
+    {
+      std::vector<std::string> fandoms;
+      buildFandomList(fandoms);
+      pickerItems_.reserve(fandoms.size() + 1);
+      for (auto& f : fandoms) pickerItems_.push_back(std::move(f));
+    }
+    if (pickerItems_.size() <= 5) {
+      size_t currentIdx = 0;
+      for (size_t i = 0; i < pickerItems_.size(); i++) {
+        if (filterMode_ == FilterMode::FOLDER_TREE
+                ? folderTreeFandom_ == pickerItems_[i]
+                : strcmp(pendingState_.fandom, pickerItems_[i].c_str()) == 0) {
+          currentIdx = i;
+          break;
+        }
+      }
+      currentIdx = (currentIdx + 1) % pickerItems_.size();
+      if (currentIdx == 0) {
+        pendingState_.fandom[0] = '\0';
+        pendingState_.relationship[0] = '\0';
+        pendingState_.relationshipNoneOnly = false;
+        if (filterMode_ == FilterMode::FOLDER_TREE) {
+          folderTreeFandom_.clear();
+          folderTreeRelationship_.clear();
+        }
+      } else {
+        strncpy(pendingState_.fandom, pickerItems_[currentIdx].c_str(), 31);
+        pendingState_.fandom[31] = '\0';
+        pendingState_.relationship[0] = '\0';
+        pendingState_.relationshipNoneOnly = false;
+        if (filterMode_ == FilterMode::FOLDER_TREE) {
+          folderTreeFandom_ = pickerItems_[currentIdx];
+          folderTreeRelationship_.clear();
+        }
+      }
+    } else {
+      int targetIdx = 0;
+      for (size_t i = 0; i < pickerItems_.size(); i++) {
+        if (filterMode_ == FilterMode::FOLDER_TREE
+                ? folderTreeFandom_ == pickerItems_[i]
+                : strcmp(pendingState_.fandom, pickerItems_[i].c_str()) == 0) {
+          targetIdx = i;
+          break;
+        }
+      }
+      launchPicker(State::FANDOM_PICKER, targetIdx);
+    }
+  } else if (row == kRowRelationship) {
+    // Relationship row: always opens a list picker if fandom is active
+    if (pendingState_.fandom[0] != '\0') {
+      state_ = State::RELATIONSHIP_PICKER;
+      pickerItems_.clear();
+      pickerItems_.push_back("Any");
+      {
+        std::vector<std::string> rels;
+        buildRelationshipList(
+            (filterMode_ == FilterMode::FOLDER_TREE ? folderTreeFandom_.c_str()
+                                                   : pendingState_.fandom),
+            rels, pickerHasNone_);
+        if (pickerHasNone_) pickerItems_.push_back("None");
+        pickerItems_.reserve(pickerItems_.size() + rels.size());
+        for (auto& r : rels) pickerItems_.push_back(std::move(r));
+      }
+      int targetIdx = 0;
+      if (pendingState_.relationshipNoneOnly) {
+        if (pickerHasNone_) targetIdx = 1;
+      } else if (pendingState_.relationship[0] != '\0') {
+        for (size_t i = 0; i < pickerItems_.size(); i++) {
+          if (filterMode_ == FilterMode::FOLDER_TREE
+                  ? folderTreeRelationship_ == pickerItems_[i]
+                  : strcmp(pendingState_.relationship, pickerItems_[i].c_str()) == 0) {
+            targetIdx = i;
+            break;
+          }
+        }
+      }
+      launchPicker(State::RELATIONSHIP_PICKER, targetIdx);
+    }
+  } else if (row == kRowRatingStatus) {
+    launchRatingStatusPicker();
+  } else if (row == kRowSavedSearches) {
+    launchSavedSearchPicker();
+  } else if (row == kRowSortBy) {
+    // Sort by cycle: Title -> Author -> Word Count -> Date Added -> Series -> Title
+    switch (pendingState_.sortMode) {
+      case SortMode::ALPHABETIC: pendingState_.sortMode = SortMode::AUTHOR; break;
+      case SortMode::AUTHOR: pendingState_.sortMode = SortMode::WORD_COUNT; break;
+      case SortMode::WORD_COUNT: pendingState_.sortMode = SortMode::DATE_ADDED; break;
+      case SortMode::DATE_ADDED: pendingState_.sortMode = SortMode::SERIES; break;
+      case SortMode::SERIES: pendingState_.sortMode = SortMode::ALPHABETIC; break;
+    }
+  } else if (row == kRowOrder) {
+    // Order cycle
+    pendingState_.ascending = !pendingState_.ascending;
+  } else if (row == kRowConfirm) {
+    // Confirm Button pressed
+    SortFilterState previous = activeState_;
+    std::vector<SavedSearchEntry> previousSavedSearches = activeSavedSearches_;
+    activeState_ = pendingState_;
+    activeSavedSearches_ = pendingSavedSearches_;
+    state_ = State::CLOSED;
+    saveState();
+
+    if ((activeState_.statusMask & 0x07) == 0) {
+      activeState_.statusMask = 0x07;
+    }
+    const uint8_t prevStatus = (previous.statusMask & 0x07) ? (previous.statusMask & 0x07) : 0x07;
+    const bool ratingStatusChanged =
+        previous.explicitFilter != activeState_.explicitFilter ||
+        prevStatus != activeState_.statusMask ||
+        previous.readingStatusMask != activeState_.readingStatusMask;
+
+    const bool fandomChanged =
+        strcmp(previous.fandom, activeState_.fandom) != 0 ||
+        strcmp(previous.relationship, activeState_.relationship) != 0 ||
+        previous.relationshipNoneOnly != activeState_.relationshipNoneOnly;
+
+    auto savedSearchesEqual = [](const std::vector<SavedSearchEntry>& a,
+                                 const std::vector<SavedSearchEntry>& b) {
+      if (a.size() != b.size()) return false;
+      for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].scope != b[i].scope || strcmp(a[i].query, b[i].query) != 0) return false;
+      }
+      return true;
+    };
+
+    const bool searchChanged =
+        strcmp(previous.query, activeState_.query) != 0 ||
+        (activeState_.query[0] != '\0' && previous.searchIn != activeState_.searchIn) ||
+        !savedSearchesEqual(previousSavedSearches, activeSavedSearches_);
+
+    const bool sortChanged =
+        previous.sortMode != activeState_.sortMode ||
+        previous.ascending != activeState_.ascending;
+
+    if (filterMode_ == FilterMode::FOLDER_TREE && fandomChanged) {
+      allowedHashes_.clear();
+      allowedHashesBuilt_ = false;
+      if (activeState_.fandom[0] != '\0') {
+        std::string scanPath = ao3Folder_;
+        if (scanPath.back() != '/') scanPath += "/";
+        scanPath += folderTreeFandom_;
+        if (activeState_.relationship[0] != '\0') {
+          scanPath += "/";
+          scanPath += folderTreeRelationship_;
+          buildAllowedHashes(scanPath, 0);
+        } else {
+          buildAllowedHashes(scanPath, 1);
+        }
+      } else {
+        if (!ao3Folder_.empty()) buildAllowedHashes(ao3Folder_, 2);
+      }
+    }
+
+    if (fandomChanged || ratingStatusChanged || searchChanged) return LoopOutcome::FILTER_CHANGED;
+    if (sortChanged) return LoopOutcome::SORT_CHANGED;
+    hostActivity_.requestUpdate(true);
+    return LoopOutcome::HANDLED;
+  }
+  hostActivity_.requestUpdate(true);
+  return LoopOutcome::HANDLED;
+}
+
+void Ao3FilterPanel::buildOverlayScreen(UiAppHost::UiScreen& screen) {
+  namespace fui = freeink::ui;
+  auto& target = screen.target();
+  auto& frame = screen.frame();
+
   const int screenWidth = renderer_.getScreenWidth();
+  const int screenHeight = renderer_.getScreenHeight();
   const int overlayH = overlayHeight();
   const int startY = kOverlayTopY;
+  const int margin = kBarMargin;
+  const bool isTouch = mappedInput_.hasTouch();
 
-  // Background white filled rectangle
-  renderer_.fillRoundedRect(0, startY, screenWidth, overlayH, 0, White);
-  // Top black edge
-  renderer_.fillRect(0, startY, screenWidth, 1, Black);
-  // Bottom edge has a 6-pixel-thick black line
-  for (int i = 0; i < 6; i++) {
-    renderer_.drawLine(0, startY + overlayH - 6 + i, screenWidth - 1,
-                       startY + overlayH - 6 + i);
+  const auto makeRect = [](int x, int y, int w, int h) -> fui::Rect {
+    return fui::Rect{static_cast<int16_t>(x), static_cast<int16_t>(y),
+                     static_cast<int16_t>(std::max(0, w)), static_cast<int16_t>(std::max(0, h))};
+  };
+
+  const auto registerHit = [&](fui::Rect rect, fui::ActionId action, int16_t value = 0) {
+    if (rect.empty()) return;
+    fui::ButtonProps hit;
+    hit.action = action;
+    hit.value = value;
+    hit.inputMask = fui::InputTouch;
+    hit.styles = fui::plainStyles(fui::Paint::none());
+    fui::button(frame, rect, hit);
+  };
+
+  // Outside-overlay dismiss regions (or anywhere outside the search bar while bar-focused)
+  const bool barFocused = (overlayRowIndex_ == kRowSearch && barFocus_ != BarFocus::None);
+  if (barFocused) {
+    const auto& searchBarSpec = rowSpec(kRowSearch);
+    const int barTop = startY + searchBarSpec.y;
+    const int barBottom = barTop + searchBarSpec.h;
+    registerHit(makeRect(0, 0, screenWidth, barTop), ACTION_OVERLAY_DISMISS);
+    registerHit(makeRect(0, barBottom, screenWidth, screenHeight - barBottom),
+                ACTION_OVERLAY_DISMISS);
+  } else {
+    registerHit(makeRect(0, 0, screenWidth, startY), ACTION_OVERLAY_DISMISS);
+    registerHit(makeRect(0, startY + overlayH, screenWidth, screenHeight - (startY + overlayH)),
+                ACTION_OVERLAY_DISMISS);
   }
 
-  // Margins
-  const int margin = kBarMargin;
+  // Background white filled rectangle
+  target.fill(makeRect(0, startY, screenWidth, overlayH), fui::Paint::solid(fui::Color::White));
+  // Top black edge
+  target.fill(makeRect(0, startY, screenWidth, 1), fui::Paint::solid(fui::Color::Black));
+  // Bottom edge: 6-pixel-thick black line
+  for (int i = 0; i < 6; i++) {
+    const int16_t lineY = static_cast<int16_t>(startY + overlayH - 6 + i);
+    target.line(fui::Point{0, lineY}, fui::Point{static_cast<int16_t>(screenWidth - 1), lineY}, 1,
+                fui::Paint::solid(fui::Color::Black));
+  }
 
-  // Search bar (40px tall: idle, highlighted, or chips mode)
+  fui::TextStyle smallStyle{};
+  smallStyle.font = fui::GfxRendererTarget::FONT_SMALL;
+  smallStyle.align = fui::TextAlign::Left;
+
+  fui::TextStyle bodyStyle{};
+  bodyStyle.font = fui::GfxRendererTarget::FONT_BODY;
+  bodyStyle.align = fui::TextAlign::Left;
+
+  fui::TextStyle titleBoldStyle{};
+  titleBoldStyle.font = fui::GfxRendererTarget::FONT_TITLE;
+  titleBoldStyle.align = fui::TextAlign::Left;
+  titleBoldStyle.bold = true;
+
+  // Search bar
   {
+    const auto& searchSpec = rowSpec(kRowSearch);
     const int barX = margin;
-    const int barY = startY + kRows[kRowSearch].y;
+    const int barY = startY + searchSpec.y;
     const int barW = screenWidth - (2 * margin);
-    const int barH = kRows[kRowSearch].h;
+    const int barH = searchSpec.h;
     const bool searchSelected = (overlayRowIndex_ == kRowSearch);
     const bool barLocked = (searchSelected && barFocus_ != BarFocus::None);
     const bool inChipsMode = (searchSelected && barFocus_ == BarFocus::Chips);
 
     if (searchSelected) {
-      renderer_.fillRoundedRect(barX, barY, barW, barH, 8, LightGray);
+      target.fill(makeRect(barX, barY, barW, barH), fui::Paint::dither(fui::Color::LightGray), 8);
     }
-    renderer_.drawRoundedRect(barX, barY, barW, barH, 1, 8, true);
+    target.stroke(makeRect(barX, barY, barW, barH), fui::Paint::solid(fui::Color::Black), 1, 8);
 
     if (barLocked) {
-      // Non-interactive chevrons in the left/right margins using SMALL_FONT_ID
       const char* leftChev = "\xC2\xAB";   // «
       const char* rightChev = "\xC2\xBB";  // »
-      const int chevY = barY + (barH - renderer_.getLineHeight(SMALL_FONT_ID)) / 2;
-      const int leftX = (barX - renderer_.getTextWidth(SMALL_FONT_ID, leftChev)) / 2;
-      const int rightX =
-          barX + barW + (margin - renderer_.getTextWidth(SMALL_FONT_ID, rightChev)) / 2;
-      renderer_.drawText(SMALL_FONT_ID, leftX, chevY, leftChev, true);
-      renderer_.drawText(SMALL_FONT_ID, rightX, chevY, rightChev, true);
+      const int leftW = renderer_.getTextWidth(SMALL_FONT_ID, leftChev);
+      const int rightW = renderer_.getTextWidth(SMALL_FONT_ID, rightChev);
+      const int leftX = (barX - leftW) / 2;
+      const int rightX = barX + barW + (margin - rightW) / 2;
+      target.text(makeRect(leftX, barY, leftW, barH), leftChev, smallStyle);
+      target.text(makeRect(rightX, barY, rightW, barH), rightChev, smallStyle);
     }
 
     if (inChipsMode) {
-      // 4 scope chips: All, Title, Author, Series
-      static constexpr const char* kChipLabels[kChipCount] = {"All", "Title", "Author", "Series"};
+      static constexpr const char* kChipLabels[kChipCount] = {
+          "All", "Title", "Author", "Series", "Tags"};
       const int pillY = barY + 4;
       const int pillH = barH - 8;
-      const int textY = pillY + (pillH - renderer_.getLineHeight(UI_10_FONT_ID)) / 2;
 
       for (int i = 0; i < kChipCount; ++i) {
         int chipX = 0, chipW = 0;
         chipRect(i, screenWidth, chipX, chipW);
         const bool chipSelected = (chipIndex_ == i);
         if (chipSelected) {
-          renderer_.fillRoundedRect(chipX, pillY, chipW, pillH, 8, Black);
+          target.fill(makeRect(chipX, pillY, chipW, pillH), fui::Paint::solid(fui::Color::Black), 8);
         }
-        const int labelW = renderer_.getTextWidth(UI_10_FONT_ID, kChipLabels[i]);
-        const int labelX = chipX + (chipW - labelW) / 2;
-        renderer_.drawText(UI_10_FONT_ID, labelX, textY, kChipLabels[i], !chipSelected);
+        fui::TextStyle chipText = bodyStyle;
+        chipText.align = fui::TextAlign::Center;
+        chipText.color = chipSelected ? fui::Color::White : fui::Color::Black;
+        target.text(makeRect(chipX, pillY, chipW, pillH), kChipLabels[i], chipText);
+        registerHit(makeRect(chipX, barY, chipW, barH), ACTION_OVERLAY_CHIP,
+                    static_cast<int16_t>(i));
       }
     } else {
-      const bool hasQuery = (pendingState_.query[0] != '\0');
+      const bool hasQuery = hasPendingSearch();
+      const bool multiSearch = isMultiSearchPending();
       const int iconX = barX + 12;
       const int iconY = barY + (barH - kBarIconSize) / 2;
-      renderer_.drawIcon(Search24IconBits, iconX, iconY, kBarIconSize);
+      target.bitmap(makeRect(iconX, iconY, kBarIconSize, kBarIconSize),
+                    fui::bitmapFromIcon(kSearch24Icon), fui::BitmapMode::Center,
+                    fui::Paint::solid(fui::Color::Black));
 
       const int textX = iconX + kBarIconSize + 8;
-      const int textY = barY + (barH - renderer_.getLineHeight(UI_10_FONT_ID)) / 2;
 
       if (hasQuery) {
-        const int saveX = saveIconX(screenWidth);
+        const int saveX = saveIconX(screenWidth, isTouch);
         const int clearX = clearIconX(screenWidth);
         const int pillY = barY + 4;
         const int pillH = barH - 8;
+        const int clearBoundary = clearX - 12;
+        const int saveBoundary = saveX - 12;
 
         const bool queryPill = (searchSelected && barFocus_ == BarFocus::Query);
-        const bool savePill = (searchSelected && barFocus_ == BarFocus::Save);
+        const bool savePill = (!multiSearch && searchSelected && barFocus_ == BarFocus::Save);
         const bool clearPill = (searchSelected && barFocus_ == BarFocus::Clear);
 
-        auto drawBarIcon = [&](const uint8_t* bits, int x, bool blackInk) {
-          const int rowBytes = (kBarIconSize + 7) / 8;
-          for (int row = 0; row < kBarIconSize; ++row) {
-            for (int col = 0; col < kBarIconSize; ++col) {
-              const uint8_t byte = bits[row * rowBytes + (col >> 3)];
-              if (((byte >> (7 - (col & 7))) & 1) == 0) {
-                renderer_.drawPixel(x + col, iconY + row, blackInk);
-              }
-            }
+        if (savePill) {
+          target.fill(makeRect(saveX - 6, pillY, kBarIconSize + 12, pillH),
+                      fui::Paint::solid(fui::Color::Black), 8);
+        }
+        if (clearPill) {
+          target.fill(makeRect(clearX - 6, pillY, kBarIconSize + 12, pillH),
+                      fui::Paint::solid(fui::Color::Black), 8);
+        }
+
+        if (!multiSearch) {
+          const freeink::Icon& bookmarkIcon =
+              isSearchSaved_ ? BookmarkOff24Icon : Bookmark24Icon;
+          target.bitmap(makeRect(saveX, iconY, kBarIconSize, kBarIconSize),
+                        fui::bitmapFromIcon(bookmarkIcon), fui::BitmapMode::Center,
+                        fui::Paint::solid(savePill ? fui::Color::White : fui::Color::Black));
+        }
+        target.bitmap(makeRect(clearX, iconY, kBarIconSize, kBarIconSize),
+                      fui::bitmapFromIcon(X24Icon), fui::BitmapMode::Center,
+                      fui::Paint::solid(clearPill ? fui::Color::White : fui::Color::Black));
+
+        static constexpr const char* kScopePrefixes[kChipCount] = {
+            "", "[Title] ", "[Author] ", "[Series] ", "[Tags] "};
+        char combined[160];
+        size_t pos = 0;
+        combined[0] = '\0';
+
+        auto appendEntry = [&](const char* q, uint8_t scope) {
+          if (pos + 1 >= sizeof(combined)) return;
+          if (pos > 0 && pos + 2 < sizeof(combined)) {
+            combined[pos++] = ',';
+            combined[pos++] = ' ';
+          }
+          const char* prefix = kScopePrefixes[scope % kChipCount];
+          const int written =
+              snprintf(combined + pos, sizeof(combined) - pos, "%s%s", prefix, q);
+          if (written > 0) {
+            pos = std::min(sizeof(combined) - 1, pos + static_cast<size_t>(written));
           }
         };
 
-        if (savePill) {
-          renderer_.fillRoundedRect(saveX - 6, pillY, kBarIconSize + 12, pillH, 8, Black);
-        }
-        if (clearPill) {
-          renderer_.fillRoundedRect(clearX - 6, pillY, kBarIconSize + 12, pillH, 8, Black);
-        }
-
-        const uint8_t* bookmarkBits =
-            isSearchSaved_ ? BookmarkOff24IconBits : Bookmark24IconBits;
-        drawBarIcon(bookmarkBits, saveX, !savePill);
-        drawBarIcon(X24IconBits, clearX, !clearPill);
-
-        static constexpr const char* kScopePrefixes[kChipCount] = {
-            "", "[Title] ", "[Author] ", "[Series] "};
-        const char* prefix = kScopePrefixes[pendingState_.searchIn % kChipCount];
-        const int prefixW = (prefix[0] != '\0') ? renderer_.getTextWidth(UI_10_FONT_ID, prefix) : 0;
-        const int maxQueryW = std::max(0, (saveX - 14) - textX - prefixW);
-
-        std::string displayQuery = prefix;
-        displayQuery += renderer_.truncatedText(UI_10_FONT_ID, pendingState_.query, maxQueryW);
-
-        if (queryPill) {
-          const int queryW = renderer_.getTextWidth(UI_10_FONT_ID, displayQuery.c_str());
-          renderer_.fillRoundedRect(textX - 6, pillY, queryW + 12, pillH, 8, Black);
-        }
-        renderer_.drawText(UI_10_FONT_ID, textX, textY, displayQuery.c_str(), !queryPill);
-      } else {
-        renderer_.drawText(UI_10_FONT_ID, textX, textY, "Search Title, Author or Series", true);
-      }
-
-      if (!searchSelected && !hasQuery) {
-        // Checkerboard dither over placeholder icon and text for dimmed grey look
-        for (int py = barY + 4; py < barY + barH - 4; py++) {
-          for (int px = barX + 10; px < barX + barW - 10; px++) {
-            if ((px + py) % 2 == 0) renderer_.drawPixel(px, py, false);
+        if (multiSearch) {
+          for (const auto& entry : pendingSavedSearches_) {
+            appendEntry(entry.query, entry.scope);
           }
+        } else {
+          appendEntry(pendingState_.query, pendingState_.searchIn);
         }
+
+        const int rightIconX = multiSearch ? clearX : saveX;
+        const int maxTextW = std::max(0, (rightIconX - 14) - textX);
+        if (maxTextW > 0 && combined[0] != '\0') {
+          const std::string displayQuery =
+              renderer_.truncatedText(UI_10_FONT_ID, combined, maxTextW);
+          if (queryPill) {
+            const int queryW = renderer_.getTextWidth(UI_10_FONT_ID, displayQuery.c_str());
+            target.fill(makeRect(textX - 6, pillY, queryW + 12, pillH),
+                        fui::Paint::solid(fui::Color::Black), 8);
+          }
+          fui::TextStyle queryText = bodyStyle;
+          queryText.color = queryPill ? fui::Color::White : fui::Color::Black;
+          target.text(makeRect(textX, barY, maxTextW, barH), displayQuery.c_str(), queryText);
+        }
+
+        // Contiguous touch hit zones for Query, Save, and Clear
+        if (multiSearch) {
+          registerHit(makeRect(barX, barY, clearBoundary - barX, barH), ACTION_OVERLAY_BAR_ZONE,
+                      static_cast<int16_t>(BarFocus::Query));
+        } else {
+          registerHit(makeRect(barX, barY, saveBoundary - barX, barH), ACTION_OVERLAY_BAR_ZONE,
+                      static_cast<int16_t>(BarFocus::Query));
+          registerHit(makeRect(saveBoundary, barY, clearBoundary - saveBoundary, barH),
+                      ACTION_OVERLAY_BAR_ZONE, static_cast<int16_t>(BarFocus::Save));
+        }
+        registerHit(makeRect(clearBoundary, barY, (barX + barW) - clearBoundary, barH),
+                    ACTION_OVERLAY_BAR_ZONE, static_cast<int16_t>(BarFocus::Clear));
+      } else {
+        target.text(makeRect(textX, barY, (barX + barW - 12) - textX, barH),
+                    "Search Title, Author, Series or Tags", bodyStyle);
+        registerHit(makeRect(barX, barY, barW, barH), ACTION_OVERLAY_ROW, kRowSearch);
       }
     }
   }
 
-  // Ubuntu 12pt Bold Header "Sort & Filter"
-  renderer_.drawText(UI_12_FONT_ID, margin + 12, startY + 74, "Sort & Filter", true,
-                     EpdFontFamily::BOLD);
+  // Ubuntu 12pt Bold Header "Sort & Filter" (+ right-aligned "Clear All X" on touch when filtered)
+  const int headerY = startY + (isTouch ? 96 : 74);
+  const int titleH = target.lineHeight(fui::GfxRendererTarget::FONT_TITLE);
+  const int headerLeft = margin + 12;
+  const int headerRight = screenWidth - margin - 12;
+  int titleMaxW = headerRight - headerLeft;
 
-  // Helper to draw pill or label
+  if (isTouch && hasPendingFiltersOrSearch()) {
+    static constexpr const char* kClearAllLabel = "Clear All";
+    static constexpr int kX24GlyphInset = 5;  // X24Icon has 5px transparent padding around its 14x14 X
+    static constexpr int kClearIconGap = 10;
+    const int bodyH = target.lineHeight(fui::GfxRendererTarget::FONT_BODY);
+    const int estLabelW = renderer_.getTextWidth(UI_10_FONT_ID, kClearAllLabel) + 8;
+    const int iconX = headerRight - kBarIconSize + kX24GlyphInset;
+    const int iconY = headerY + (titleH - kBarIconSize) / 2;
+    const int textRight = (iconX + kX24GlyphInset) - kClearIconGap;
+    const int textLeft = std::max(headerLeft, textRight - estLabelW);
+    const int textY = headerY + std::max(0, (titleH - bodyH) / 2);
+
+    fui::TextStyle clearAllStyle = bodyStyle;
+    clearAllStyle.align = fui::TextAlign::Right;
+    clearAllStyle.bold = true;
+
+    target.text(makeRect(textLeft, textY, textRight - textLeft, bodyH), kClearAllLabel,
+                clearAllStyle);
+    target.bitmap(makeRect(iconX, iconY, kBarIconSize, kBarIconSize),
+                  fui::bitmapFromIcon(X24Icon), fui::BitmapMode::Center,
+                  fui::Paint::solid(fui::Color::Black));
+
+    if (!barFocused) {
+      const int hitX = std::max(margin, textLeft - 12);
+      const int hitY = headerY - 10;
+      const int hitH = std::max(titleH + 20, 44);
+      registerHit(makeRect(hitX, hitY, (screenWidth - margin) - hitX, hitH),
+                  ACTION_OVERLAY_CLEAR_ALL);
+    }
+
+    titleMaxW = std::max(0, (textLeft - 12) - headerLeft);
+  }
+
+  target.text(makeRect(headerLeft, headerY, titleMaxW, titleH), "Sort & Filter", titleBoldStyle);
+
+  // Helper to draw pill or label and register its touch target
   auto drawOverlayRow = [&](Row row, const char* label, const char* val,
                             bool disabled = false) {
-    const int rowY = startY + kRows[row].y + 6;
+    const auto& spec = rowSpec(row);
+    const int boxY = startY + spec.y;
+    const int boxH = spec.h;
+    const int textPadY =
+        isTouch ? std::max(0, (boxH - target.lineHeight(fui::GfxRendererTarget::FONT_BODY)) / 2)
+                : 6;
+    const int textY = boxY + textPadY;
+    const int lineH = target.lineHeight(fui::GfxRendererTarget::FONT_BODY);
     const bool isSelected = (overlayRowIndex_ == row);
 
     if (isSelected && !disabled) {
-      renderer_.fillRoundedRect(margin, rowY - 6, screenWidth - (2 * margin), 34, 6, true, true,
-                                true, true, LightGray);
+      target.fill(makeRect(margin, boxY, screenWidth - (2 * margin), boxH),
+                  fui::Paint::dither(fui::Color::LightGray), 6);
     }
 
-    // Label text — always draw in black; dimming is handled via checkerboard dither below
-    renderer_.drawText(UI_10_FONT_ID, margin + 12, rowY, label, true);
+    // Label text — always draw in black; dimming is handled via checkerboard dither in renderOverlay()
+    const int valW = renderer_.getTextWidth(UI_10_FONT_ID, val);
+    target.text(makeRect(margin + 12, textY, screenWidth - 2 * margin - 24, lineH), label,
+                bodyStyle);
 
     // Value text
     if (isSelected && !disabled) {
-      // Draw black pill
-      int valW = renderer_.getTextWidth(UI_10_FONT_ID, val);
-      int pillW = valW + 24;
-      int pillX = screenWidth - margin - pillW;
-      renderer_.fillRoundedRect(pillX, rowY - 6, pillW, 34, 6, Black);
-      renderer_.drawText(UI_10_FONT_ID, pillX + 12, rowY - 1, val, false);
+      const int pillW = valW + 24;
+      const int pillX = screenWidth - margin - pillW;
+      target.fill(makeRect(pillX, boxY, pillW, boxH), fui::Paint::solid(fui::Color::Black), 6);
+      fui::TextStyle pillText = bodyStyle;
+      pillText.color = fui::Color::White;
+      target.text(makeRect(pillX + 12, textY - 1, valW, lineH), val, pillText);
     } else {
-      // Plain right-aligned value text — always draw in black; dimming handled below
-      int valW = renderer_.getTextWidth(UI_10_FONT_ID, val);
-      renderer_.drawText(UI_10_FONT_ID, screenWidth - margin - valW - 12, rowY, val, true);
+      target.text(makeRect(screenWidth - margin - valW - 12, textY, valW, lineH), val, bodyStyle);
     }
 
-    // Apply checkerboard dither over the entire row to create a dimmed/grayed-out effect
-    if (disabled) {
-      const int lineH = renderer_.getLineHeight(UI_10_FONT_ID);
-      for (int py = rowY; py < rowY + lineH; py++) {
-        for (int px = margin + 12; px < screenWidth - margin - 12; px++) {
-          if ((px + py) % 2 == 0) renderer_.drawPixel(px, py, false);
-        }
-      }
+    if (!disabled && !barFocused) {
+      registerHit(makeRect(margin, boxY, screenWidth - 2 * margin, boxH), ACTION_OVERLAY_ROW,
+                  static_cast<int16_t>(row));
     }
   };
 
@@ -974,6 +1375,16 @@ void Ao3FilterPanel::renderOverlay() {
     if (statusBits & 0x02) appendPart("WIPs");
     if (statusBits & 0x04) appendPart("One-Shots");
   }
+  const uint8_t readingBits = pendingState_.readingStatusMask & 0x07;
+  if (readingBits != 0 && readingBits != 0x07) {
+    auto appendReading = [&](const char* part) {
+      if (!rsVal.empty()) rsVal += ", ";
+      rsVal += part;
+    };
+    if (readingBits & 0x01) appendReading("Unread");
+    if (readingBits & 0x02) appendReading("Reading");
+    if (readingBits & 0x04) appendReading("Finished");
+  }
   std::string rsDisplay = getTruncatedValue(rsVal.c_str());
   drawOverlayRow(kRowRatingStatus, "Rating & Status", rsDisplay.c_str());
 
@@ -981,7 +1392,12 @@ void Ao3FilterPanel::renderOverlay() {
   const auto& savedSearches = Ao3SavedSearchStore::entries();
   std::string savedVal = "None";
   if (!savedSearches.empty()) {
-    if (isSearchSaved_) {
+    if (isMultiSearchPending()) {
+      char countBuf[16];
+      snprintf(countBuf, sizeof(countBuf), "%u active",
+               static_cast<unsigned>(pendingSavedSearches_.size()));
+      savedVal = countBuf;
+    } else if (isSearchSaved_) {
       SavedSearchEntry cur;
       strncpy(cur.query, pendingState_.query, sizeof(cur.query) - 1);
       cur.scope = pendingState_.searchIn % kChipCount;
@@ -1010,18 +1426,67 @@ void Ao3FilterPanel::renderOverlay() {
   drawOverlayRow(kRowOrder, "Order", pendingState_.ascending ? "Ascending" : "Descending");
 
   // Confirm Button
-  const int btnY = startY + kRows[kRowConfirm].y;
+  const auto& confirmSpec = rowSpec(kRowConfirm);
+  const int btnY = startY + confirmSpec.y;
   const int btnW = screenWidth - margin * 2;
-  const int btnH = kRows[kRowConfirm].h;
+  const int btnH = confirmSpec.h;
   const bool confirmSelected = (overlayRowIndex_ == kRowConfirm);
+  const int confirmPadY =
+      isTouch ? std::max(0, (btnH - target.lineHeight(fui::GfxRendererTarget::FONT_TITLE)) / 2)
+              : 2;
+
+  fui::TextStyle confirmText = titleBoldStyle;
+  confirmText.align = fui::TextAlign::Center;
+  confirmText.color = confirmSelected ? fui::Color::White : fui::Color::Black;
 
   if (confirmSelected) {
-    renderer_.fillRoundedRect(margin, btnY, btnW, btnH, 8, Black);
-    renderer_.drawRoundedRect(margin, btnY, btnW, btnH, 1, 8, true);
-    renderer_.drawCenteredText(UI_12_FONT_ID, btnY + 2, "Confirm", false, EpdFontFamily::BOLD);
-  } else {
-    renderer_.drawRoundedRect(margin, btnY, btnW, btnH, 1, 8, true);
-    renderer_.drawCenteredText(UI_12_FONT_ID, btnY + 2, "Confirm", true, EpdFontFamily::BOLD);
+    target.fill(makeRect(margin, btnY, btnW, btnH), fui::Paint::solid(fui::Color::Black), 8);
+  }
+  target.stroke(makeRect(margin, btnY, btnW, btnH), fui::Paint::solid(fui::Color::Black), 1, 8);
+  target.text(makeRect(margin, btnY + confirmPadY, btnW,
+                       target.lineHeight(fui::GfxRendererTarget::FONT_TITLE)),
+              "Confirm", confirmText);
+  if (!barFocused) {
+    registerHit(makeRect(margin, btnY, btnW, btnH), ACTION_OVERLAY_ROW, kRowConfirm);
+  }
+}
+
+void Ao3FilterPanel::renderOverlay() {
+  uiHost_.renderUi();
+
+  // Preserve exact checkerboard dimming over idle search placeholder and disabled rows
+  const int screenWidth = renderer_.getScreenWidth();
+  const int startY = kOverlayTopY;
+  const int margin = kBarMargin;
+  const bool isTouch = mappedInput_.hasTouch();
+
+  const auto& searchSpec = rowSpec(kRowSearch);
+  const bool searchSelected = (overlayRowIndex_ == kRowSearch);
+  const bool inChipsMode = (searchSelected && barFocus_ == BarFocus::Chips);
+  if (!inChipsMode && !searchSelected && !hasPendingSearch()) {
+    const int barX = margin;
+    const int barY = startY + searchSpec.y;
+    const int barW = screenWidth - (2 * margin);
+    const int barH = searchSpec.h;
+    for (int py = barY + 4; py < barY + barH - 4; py++) {
+      for (int px = barX + 10; px < barX + barW - 10; px++) {
+        if ((px + py) % 2 == 0) renderer_.drawPixel(px, py, false);
+      }
+    }
+  }
+
+  const int lineH = renderer_.getLineHeight(UI_10_FONT_ID);
+  for (int r = kRowFandom; r <= kRowOrder; ++r) {
+    if (!isRowDisabled(r)) continue;
+    const auto& spec = rowSpec(r);
+    const int boxY = startY + spec.y;
+    const int textPadY = isTouch ? std::max(0, (spec.h - lineH) / 2) : 6;
+    const int rowY = boxY + textPadY;
+    for (int py = rowY; py < rowY + lineH; py++) {
+      for (int px = margin + 12; px < screenWidth - margin - 12; px++) {
+        if ((px + py) % 2 == 0) renderer_.drawPixel(px, py, false);
+      }
+    }
   }
 }
 
@@ -1046,7 +1511,10 @@ void Ao3FilterPanel::renderPicker() {
     uiHost_.renderUi();
   }
 
-  const char* backLabel = (state_ == State::RATING_STATUS_PICKER) ? "« Save" : tr(STR_BACK);
+  const char* backLabel =
+      (state_ == State::RATING_STATUS_PICKER || state_ == State::SAVED_SEARCH_PICKER)
+          ? "« Save"
+          : tr(STR_BACK);
   const auto labels = 
       mappedInput_.mapLabels(backLabel, tr(STR_CONFIRM), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer_, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -1094,16 +1562,19 @@ void Ao3FilterPanel::buildFandomList(std::vector<std::string>& out) const {
   f.read(&version, 1);
   f.read((uint8_t*)&recordCount, 2);
 
-  if (memcmp(magic, "AO3X", 4) != 0 || recordCount > MAX_LIBRARY_BOOKS) {
+  const uint64_t requiredSize = static_cast<uint64_t>(INDEX_HEADER_SIZE) +
+                                static_cast<uint64_t>(recordCount) * sizeof(CompactIndexRecord);
+  if (memcmp(magic, "AO3X", 4) != 0 || version != 1 || f.fileSize64() < requiredSize) {
     f.close();
     return;
   }
 
-  // Skip remaining header bytes (nextSequence [4] + reserved [1] = 5 bytes)
-  f.seek(12);
+  // Over-capacity indexes remain browsable but only the device-safe prefix is loaded.
+  f.seek(INDEX_HEADER_SIZE);
 
   CompactIndexRecord rec;
-  for (uint16_t i = 0; i < recordCount; i++) {
+  const uint16_t recordsToRead = std::min<uint16_t>(recordCount, MAX_LIBRARY_BOOKS);
+  for (uint16_t i = 0; i < recordsToRead; i++) {
     if (f.read((uint8_t*)&rec, sizeof(rec)) != sizeof(rec)) break;
     if (rec.flags & 0x01 || rec.fandom[0] == '\0') continue;
     if (Ao3TagMergeStore::isSubFandom(fnv1a(rec.fandom))) continue;
@@ -1168,15 +1639,18 @@ void Ao3FilterPanel::buildRelationshipList(const char* fandom, std::vector<std::
   f.read(&version, 1);
   f.read((uint8_t*)&recordCount, 2);
 
-  if (memcmp(magic, "AO3X", 4) != 0 || recordCount > MAX_LIBRARY_BOOKS) {
+  const uint64_t requiredSize = static_cast<uint64_t>(INDEX_HEADER_SIZE) +
+                                static_cast<uint64_t>(recordCount) * sizeof(CompactIndexRecord);
+  if (memcmp(magic, "AO3X", 4) != 0 || version != 1 || f.fileSize64() < requiredSize) {
     f.close();
     return;
   }
 
-  f.seek(12);
+  f.seek(INDEX_HEADER_SIZE);
 
   CompactIndexRecord rec;
-  for (uint16_t i = 0; i < recordCount; i++) {
+  const uint16_t recordsToRead = std::min<uint16_t>(recordCount, MAX_LIBRARY_BOOKS);
+  for (uint16_t i = 0; i < recordsToRead; i++) {
     if (f.read((uint8_t*)&rec, sizeof(rec)) != sizeof(rec)) break;
     if (rec.flags & 0x01) continue;
     if (strcmp(rec.fandom, fandom) != 0) continue;
@@ -1218,11 +1692,19 @@ void Ao3FilterPanel::closePicker() {
     if ((pendingState_.statusMask & 0x07) == 0) {
       pendingState_.statusMask = 0x07;
     }
+    if ((pendingState_.readingStatusMask & 0x07) == 0) {
+      pendingState_.readingStatusMask = 0x07;
+    }
     overlayRowIndex_ = nextSelectableRow(overlayRowIndex_, +1);
+  } else if (state_ == State::SAVED_SEARCH_PICKER) {
+    barFocus_ = BarFocus::None;
+    if (overlayRowIndex_ == kRowSavedSearches) {
+      overlayRowIndex_ = nextSelectableRow(overlayRowIndex_, +1);
+    }
   }
-  uiHost_.closeRouting();
   pickerRowItems_.clear();
   state_ = State::OVERLAY;
+  setupOverlayUi();
   hostActivity_.requestUpdate(true);
 }
 
@@ -1249,6 +1731,7 @@ void Ao3FilterPanel::launchPicker(State newState, int targetSelectedIndex) {
   pickerNav_.selected = targetSelectedIndex;
   pickerNav_.follow(pickerItems_.size());
 
+  restoreScaleFonts();
   uiHost_.resetUi();
   uiHost_.app.on(ACTION_PICKER_ROW, &Ao3FilterPanel::onPickerRowActionTrampoline, this);
   uiHost_.app.setScreen(&Ao3FilterPanel::pickerScreenTrampoline, this);
@@ -1257,44 +1740,122 @@ void Ao3FilterPanel::launchPicker(State newState, int targetSelectedIndex) {
 }
 
 void Ao3FilterPanel::syncRatingStatusItems() {
-  if (pickerRowItems_.size() != 5) return;
+  if (pickerRowItems_.size() != 8) return;
   pickerRowItems_[0].toggleChecked = (pendingState_.explicitFilter == 1);
   pickerRowItems_[1].toggleChecked = (pendingState_.explicitFilter == 2);
   pickerRowItems_[2].toggleChecked = (pendingState_.statusMask & 0x01) != 0;
   pickerRowItems_[3].toggleChecked = (pendingState_.statusMask & 0x02) != 0;
   pickerRowItems_[4].toggleChecked = (pendingState_.statusMask & 0x04) != 0;
+  pickerRowItems_[5].toggleChecked = (pendingState_.readingStatusMask & 0x01) != 0;
+  pickerRowItems_[6].toggleChecked = (pendingState_.readingStatusMask & 0x02) != 0;
+  pickerRowItems_[7].toggleChecked = (pendingState_.readingStatusMask & 0x04) != 0;
 }
 
 void Ao3FilterPanel::launchRatingStatusPicker() {
-  static constexpr const char* kLabels[5] = {
+  static constexpr const char* kLabels[8] = {
       "Explicit Only",
       "Exclude Explicit",
       "Completed",
       "WIPs",
       "One-Shots",
+      "Unread",
+      "Reading",
+      "Finished",
   };
-  pickerItems_.assign(kLabels, kLabels + 5);
+  pickerItems_.assign(kLabels, kLabels + 8);
   pickerRowItems_.clear();
-  pickerRowItems_.resize(5);
-  for (int i = 0; i < 5; ++i) {
+  pickerRowItems_.resize(8);
+  for (int i = 0; i < 8; ++i) {
     pickerRowItems_[i].label = kLabels[i];
     pickerRowItems_[i].actionValue = static_cast<int16_t>(i);
     pickerRowItems_[i].toggle = true;
   }
   pickerRowItems_[0].sectionHeading = "Rating";
   pickerRowItems_[2].sectionHeading = "Status";
+  pickerRowItems_[5].sectionHeading = "Reading Status";
   syncRatingStatusItems();
 
   pickerNav_.reset();
   pickerNav_.selected = 0;
   pickerNav_.follow(pickerItems_.size());
 
+  restoreScaleFonts();
   uiHost_.resetUi();
   uiHost_.app.on(ACTION_PICKER_ROW, &Ao3FilterPanel::onPickerRowActionTrampoline, this);
   uiHost_.app.on(ACTION_PICKER_BACK, &Ao3FilterPanel::onPickerRowActionTrampoline, this);
   uiHost_.app.setScreen(&Ao3FilterPanel::pickerScreenTrampoline, this);
 
   state_ = State::RATING_STATUS_PICKER;
+}
+
+void Ao3FilterPanel::syncSavedSearchItems() {
+  const auto& saved = Ao3SavedSearchStore::entries();
+  if (pickerRowItems_.size() != saved.size()) return;
+
+  for (size_t i = 0; i < saved.size(); ++i) {
+    const uint8_t normScope = saved[i].scope % kChipCount;
+    bool checked = false;
+    for (const auto& active : pendingSavedSearches_) {
+      if ((active.scope % kChipCount) == normScope &&
+          strcasecmp(active.query, saved[i].query) == 0) {
+        checked = true;
+        break;
+      }
+    }
+    pickerRowItems_[i].toggleChecked = checked;
+  }
+}
+
+void Ao3FilterPanel::launchSavedSearchPicker() {
+  const auto& saved = Ao3SavedSearchStore::entries();
+  if (saved.empty()) return;
+
+  pickerItems_.clear();
+  pickerItems_.reserve(saved.size());
+  pickerRowItems_.clear();
+  pickerRowItems_.resize(saved.size());
+
+  int targetIdx = -1;
+  for (size_t i = 0; i < saved.size(); ++i) {
+    pickerItems_.push_back(saved[i].query);
+    pickerRowItems_[i].label = pickerItems_[i].c_str();
+    pickerRowItems_[i].actionValue = static_cast<int16_t>(i);
+    pickerRowItems_[i].toggle = true;
+
+    if (i == 0 || saved[i].scope != saved[i - 1].scope) {
+      switch (saved[i].scope) {
+        case 2: pickerRowItems_[i].sectionHeading = "Author"; break;
+        case 3: pickerRowItems_[i].sectionHeading = "Series"; break;
+        case 1: pickerRowItems_[i].sectionHeading = "Title"; break;
+        case 0: pickerRowItems_[i].sectionHeading = "All"; break;
+        case 4: pickerRowItems_[i].sectionHeading = "Additional Tags"; break;
+        default: pickerRowItems_[i].sectionHeading = nullptr; break;
+      }
+    }
+
+    if (targetIdx < 0) {
+      for (const auto& active : pendingSavedSearches_) {
+        if ((active.scope % kChipCount) == (saved[i].scope % kChipCount) &&
+            strcasecmp(active.query, saved[i].query) == 0) {
+          targetIdx = static_cast<int>(i);
+          break;
+        }
+      }
+    }
+  }
+  syncSavedSearchItems();
+
+  pickerNav_.reset();
+  pickerNav_.selected = (targetIdx >= 0) ? targetIdx : 0;
+  pickerNav_.follow(pickerItems_.size());
+
+  restoreScaleFonts();
+  uiHost_.resetUi();
+  uiHost_.app.on(ACTION_PICKER_ROW, &Ao3FilterPanel::onPickerRowActionTrampoline, this);
+  uiHost_.app.on(ACTION_PICKER_BACK, &Ao3FilterPanel::onPickerRowActionTrampoline, this);
+  uiHost_.app.setScreen(&Ao3FilterPanel::pickerScreenTrampoline, this);
+
+  state_ = State::SAVED_SEARCH_PICKER;
 }
 
 void Ao3FilterPanel::confirmPickerSelection(int selectedIndex) {
@@ -1309,11 +1870,56 @@ void Ao3FilterPanel::confirmPickerSelection(int selectedIndex) {
       pendingState_.statusMask ^= 0x02;
     } else if (selectedIndex == 4) {
       pendingState_.statusMask ^= 0x04;
+    } else if (selectedIndex == 5) {
+      pendingState_.readingStatusMask ^= 0x01;
+    } else if (selectedIndex == 6) {
+      pendingState_.readingStatusMask ^= 0x02;
+    } else if (selectedIndex == 7) {
+      pendingState_.readingStatusMask ^= 0x04;
     }
-    if (selectedIndex >= 0 && selectedIndex < 5) {
+    if (selectedIndex >= 0 && selectedIndex < 8) {
       pickerNav_.selected = selectedIndex;
     }
     syncRatingStatusItems();
+    hostActivity_.requestUpdate(true);
+    return;
+  }
+  if (state_ == State::SAVED_SEARCH_PICKER) {
+    const auto& saved = Ao3SavedSearchStore::entries();
+    if (selectedIndex >= 0 && static_cast<size_t>(selectedIndex) < saved.size()) {
+      const uint8_t normScope = saved[selectedIndex].scope % kChipCount;
+      auto it = std::find_if(pendingSavedSearches_.begin(), pendingSavedSearches_.end(),
+                             [&](const SavedSearchEntry& e) {
+                               return (e.scope % kChipCount) == normScope &&
+                                      strcasecmp(e.query, saved[selectedIndex].query) == 0;
+                             });
+      if (it != pendingSavedSearches_.end()) {
+        pendingSavedSearches_.erase(it);
+      } else {
+        SavedSearchEntry entry;
+        strncpy(entry.query, saved[selectedIndex].query, sizeof(entry.query) - 1);
+        entry.query[sizeof(entry.query) - 1] = '\0';
+        entry.scope = normScope;
+        pendingSavedSearches_.push_back(entry);
+      }
+
+      if (pendingSavedSearches_.size() == 1) {
+        strncpy(pendingState_.query, pendingSavedSearches_[0].query,
+                sizeof(pendingState_.query) - 1);
+        pendingState_.query[sizeof(pendingState_.query) - 1] = '\0';
+        pendingState_.searchIn = pendingSavedSearches_[0].scope % kChipCount;
+        chipIndex_ = pendingState_.searchIn;
+        isSearchSaved_ = true;
+      } else {
+        pendingState_.query[0] = '\0';
+        pendingState_.searchIn = 0;
+        chipIndex_ = 0;
+        isSearchSaved_ = false;
+      }
+
+      pickerNav_.selected = selectedIndex;
+      syncSavedSearchItems();
+    }
     hostActivity_.requestUpdate(true);
     return;
   }
@@ -1336,7 +1942,7 @@ void Ao3FilterPanel::confirmPickerSelection(int selectedIndex) {
         folderTreeRelationship_.clear();
       }
     }
-    } else if (state_ == State::RELATIONSHIP_PICKER) {
+  } else if (state_ == State::RELATIONSHIP_PICKER) {
     if (selectedIndex == 0) {
       pendingState_.relationship[0] = '\0';
       pendingState_.relationshipNoneOnly = false;
@@ -1353,20 +1959,11 @@ void Ao3FilterPanel::confirmPickerSelection(int selectedIndex) {
         folderTreeRelationship_ = pickerItems_[selectedIndex];
       }
     }
-  } else if (state_ == State::SAVED_SEARCH_PICKER) {
-    const auto& saved = Ao3SavedSearchStore::entries();
-    if (selectedIndex >= 0 && static_cast<size_t>(selectedIndex) < saved.size()) {
-      strncpy(pendingState_.query, saved[selectedIndex].query, sizeof(pendingState_.query) - 1);
-      pendingState_.query[sizeof(pendingState_.query) - 1] = '\0';
-      pendingState_.searchIn = saved[selectedIndex].scope % kChipCount;
-      chipIndex_ = pendingState_.searchIn;
-      isSearchSaved_ = true;
-    }
   }
   overlayRowIndex_ = nextSelectableRow(overlayRowIndex_, +1);
-  uiHost_.closeRouting();
   pickerRowItems_.clear();
   state_ = State::OVERLAY;
+  setupOverlayUi();
   hostActivity_.requestUpdate(true);
 }
 
@@ -1378,7 +1975,8 @@ void Ao3FilterPanel::buildPickerScreen(UiAppHost::UiScreen& screen) {
       static_cast<int16_t>(metrics.buttonHintsHeight),
       0});
 
-  if (state_ == State::RATING_STATUS_PICKER && mappedInput_.hasTouch()) {
+  if ((state_ == State::RATING_STATUS_PICKER || state_ == State::SAVED_SEARCH_PICKER) &&
+      mappedInput_.hasTouch()) {
     static constexpr freeink::ui::FooterAction kActions[] = {{"« Save", ACTION_PICKER_BACK}};
     screen.footer(kActions, 1);
   }
