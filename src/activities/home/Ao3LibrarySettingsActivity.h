@@ -30,7 +30,7 @@ class Ao3LibrarySettingsActivity final : public UiListActivity {
   // member storage (instead of local std::vectors) avoids allocator churn on
   // every repaint. Labels are constant (see kRowLabels in the .cpp); only the
   // value strings change between passes.
-  static constexpr int ROW_COUNT = 11;
+  static constexpr int ROW_COUNT = 10;
   freeink::ui::ListItem rowItems[ROW_COUNT];
   std::string rowValues[ROW_COUNT];  // backing storage for rowItems[i].value
 

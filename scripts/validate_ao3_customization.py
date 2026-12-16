@@ -29,7 +29,6 @@ settings = text("src/activities/home/Ao3LibrarySettingsActivity.cpp")
 archive = text("src/activities/Ao3ArchiveHelper.cpp")
 end = text("src/activities/reader/Ao3EndOfBookActivity.cpp")
 home = text("src/activities/home/HomeActivity.cpp")
-refresh = text("src/activities/home/Ao3RefreshActivity.cpp")
 tag_search = text("src/Ao3TagTextSearch.cpp")
 receive = text("src/activities/network/Ao3ReceiveActivity.cpp")
 sync = text("src/activities/network/AO3SyncActivity.cpp")
@@ -49,7 +48,8 @@ require("unsupported EPUBs move to Skipped AO3", 'archiveRoot = "/Skipped AO3"' 
 require("damaged EPUB repair and download-again handling remain", all(token in indexer for token in (
     "patchZipHeaders", "salvageDamaged", "moveToDownloadAgain", "DIR_REPAIR")))
 require("reading filter has Unread Reading Finished", all(token in filter_cpp for token in (
-    '"Unread"', '"Reading"', '"Finished"', "WAITING_FOR_CHAPTER", "NEW_CHAPTER_AVAILABLE")))
+    '"Unread"', '"Reading"', '"Finished"')) and all(token in librarian for token in (
+    "WAITING_FOR_CHAPTER", "NEW_CHAPTER_AVAILABLE")))
 require("Additional Tags uses streaming TSV search", "Ao3TagTextSearch::collectMatches" in filter_cpp and
         "while (file.available())" in tag_search)
 require("TSV is not rewritten or reduced to compact tags", "openFileForWrite" not in tag_search)
@@ -62,19 +62,19 @@ require("Archive and Move to Read are separate end-of-book actions", "ROW_ARCHIV
 require("only Go Home invokes home navigation", "activityManager.goHome" not in end)
 require("exact centered kudos reminder is preserved", "Remember to leave kudos and a comment on the AO3 story page. :)" in end and
         "bannerStyle.align = fui::TextAlign::Center" in end)
-require("Refresh Updated EPUBs is separate from cleanup", "Refresh Updated EPUBs" in settings and
-        "sanitizeIndex" in settings and "Ao3RefreshActivity" in settings)
-require("refresh covers all three indexes", all(token in refresh for token in (
-    "Ao3Paths::MAIN_INDEX", "Ao3Paths::BOOKMARKS_INDEX", "Ao3Paths::REPOSITORY_INDEX")))
-require("Aves update paths mark metadata refresh pending", "Ao3UpdateTracker::markChanged" in receive and
-        "Ao3UpdateTracker::markChanged" in sync)
+require("EPUB refresh tools and trackers have been removed", "Ao3RefreshActivity" not in library and
+        "Ao3RefreshActivity" not in settings and "Refresh Updated EPUBs" not in settings and
+        "Ao3UpdateTracker" not in librarian and "Ao3UpdateTracker" not in receive and
+        "Ao3UpdateTracker" not in sync)
+require("manual reindex in secondary libraries uses native indexing", "Reindex Selected Book" in library and
+        "Ao3IndexMode::SINGLE" in library and "mode_), handler" in library)
 require("Repository is available from Home", "onRepositoryOpen" in home and "AO3 Repository" in home)
 require("secondary settings action is disabled", "executeManagePanel = mode_ == Ao3LibraryMode::REGULAR" in library and
         "enabled = i == 0 || mode_ == Ao3LibraryMode::REGULAR" in library)
 require("auto folder indexing is Main-only", "mode_ == Ao3LibraryMode::REGULAR && autoIndexOnOpen_" in library)
-require("secondary management runs refresh, not folder indexing",
+require("secondary management uses selected-book indexing",
         "managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR" in library and
-        "std::make_unique<Ao3RefreshActivity>" in library)
+        "std::make_unique<Ao3IndexActivity>" in library)
 require("upstream swapNavButtons preference remains", "swapNavButtons && screenState" in library)
 require("filter left-edge/back handling remains", "Button::Back" in filter_cpp)
 

@@ -25,7 +25,6 @@
 #include "../util/KeyboardEntryActivity.h"
 #include "Ao3IndexActivity.h"
 #include "Ao3LibrarySettingsActivity.h"
-#include "Ao3RefreshActivity.h"
 #include "Ao3MarkedForLaterStore.h"
 #include "BookActionActivity.h"
 // Silent restart to Dashboard or AO3 Library, depending on the hint set by the activity that
@@ -569,12 +568,22 @@ void Ao3LibraryActivity::loop() {
 
     if (executeManagePanel) {
       if (managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR) {
+        // The secondary libraries do not scan a directory. Reindex one selected
+        // book via the native indexing path; never launch EPUB-change detection.
         screenState = ScreenState::LIBRARY;
-        auto handler = [this](const ActivityResult&) {
-          rebuildViewEntries();
-          requestUpdate(true);
-        };
-        startActivityForResult(std::make_unique<Ao3RefreshActivity>(renderer, mappedInput), handler);
+        if (selectorIndex < viewEntries.size()) {
+          std::string bookPath;
+          if (Ao3Librarian::readPathForHash(viewEntries[selectorIndex].cacheHash, bookPath)) {
+            auto handler = [this](const ActivityResult&) {
+              rebuildViewEntries();
+              requestUpdate(true);
+            };
+            startActivityForResult(std::make_unique<Ao3IndexActivity>(
+                renderer, mappedInput, Ao3IndexMode::SINGLE, bookPath,
+                false, false, mode_), handler);
+          }
+        }
+        requestUpdate(true);
       } else if (managePanelRowIndex == 0) {
         // "Index New Books" / "Reindex Bookmarks"
         bool hasFolder = (mode_ == Ao3LibraryMode::BOOKMARKS);
@@ -900,12 +909,12 @@ void Ao3LibraryActivity::renderManagePanel() {
 
   // Row definitions
   const char* rowLabels[2] = {
-      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" : "Refresh Updated EPUBs",
+      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" : "Reindex Selected Book",
       "Settings"};
   const char* rowDescs[2] = {
       mode_ == Ao3LibraryMode::REGULAR
           ? "Scan AO3 folder & find unindexed epubs"
-          : "Refresh changed metadata without moving books",
+          : "Rebuild metadata for the selected book",
       "Set AO3 folder & Filter mode"};
 
   const int firstRowY = panelY + 62;

@@ -14,9 +14,9 @@ Foundation: official `AvesO3-PinUIRestyle` source supplied by the user. The olde
 - The native filter panel adds Unread, Reading, and Finished. `START` and `MARKED_FOR_LATER` map to Unread; `READING`, `WAITING_FOR_CHAPTER`, and `NEW_CHAPTER_AVAILABLE` map to Reading; `FINISHED` maps to Finished. Upstream WIP transitions are unchanged.
 - Native search adds an Additional Tags scope backed by a streaming, read-only scan of `/.crosspoint/ao3_tag_text.tsv`. Full PC-generated rows are not shortened or rebuilt. Duplicate rows are deduplicated in search results and obsolete hashes cannot match a current index entry.
 - Unsupported EPUBs found by Main indexing are moved to `/Skipped AO3` with relative paths preserved. Damaged EPUB repair, download-again fallback, and batch continuation are retained.
-- `Refresh Updated EPUBs` is separate from Library Cleanup. It scans all three indexes, uses file size and modification time snapshots in each `/.crosspoint/epub_<hash>/ao3_refresh.bin`, consumes explicit pending markers from AvesO3 update paths, verifies stable Work ID when a baseline exists, refreshes only changed metadata in the owning index, preserves progress/status/membership, and invalidates content-derived caches only.
+- `Refresh Updated EPUBs` and its snapshot/pending-marker tracking have been removed. Main, Bookmarks and Repository retain explicit single-book reindexing. Work-ID duplicate classification and its TSV report remain independent of refresh.
 - End-of-book Bookmark, Finished, Archive, Move to Read, AO3 page, series, and update actions remain on the screen. Only Go Home performs home navigation. The centered reminder is exactly: `Remember to leave kudos and a comment on the AO3 story page. :)`
-- Main-only automatic folder indexing is preserved. Bookmarks and Repository are not auto-scanned; they are changed by explicit membership actions and maintenance. Their normal browsing, filters, navigation, and refresh operation remain available.
+- Main-only automatic folder indexing is preserved. Bookmarks and Repository are not auto-scanned; they are changed by explicit membership actions and maintenance. Their normal browsing, filters, navigation, and manual reindex operation remain available.
 - The upstream `swapNavButtons` preference, hardware navigation, and filter Back/left-edge behavior remain intact. The Settings row is disabled in secondary-library management views.
 
 ## Validation
@@ -30,6 +30,6 @@ pio run -e default
 pio run -e x4pro
 ```
 
-The static contract validator and host syntax/tests for the new core headers, snapshot tracker, and streaming TSV matcher were run in the delivery environment. Full PlatformIO builds and repository formatting require PlatformIO, the pinned FreeInk submodule, and clang-format 21; those tools were unavailable in the delivery container and must be run before merging.
+The rollback static contract validator was run in the delivery environment. Full PlatformIO builds and hardware regression tests were not run here; run them on your configured toolchain before merging.
 
-Hardware checks remain required for Main auto-indexing, index-only transfers, optional movement, over-capacity read-only browsing, all four orientations, update refresh, and internal/PSRAM heap headroom.
+Hardware checks remain required for Main auto-indexing, index-only transfers, optional movement, over-capacity read-only browsing, all four orientations, manual reindex, and internal/PSRAM heap headroom.

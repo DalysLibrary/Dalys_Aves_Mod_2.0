@@ -9,7 +9,6 @@
 #include <initializer_list>
 #include "Ao3FolderPickerActivity.h"
 #include "Ao3CoverAssignmentActivity.h"
-#include "Ao3RefreshActivity.h"
 #include "components/UITheme.h"
 #include "LibraryBuilder.h"
 #include "fontIds.h"
@@ -31,8 +30,7 @@ constexpr const char* kRowLabels[] = {
   "Side Button Layout",
   "Customize Fandom Covers",
   "Move EPUBs on Bookmark/Archive",
-  "Library Cleanup",
-  "Refresh Updated EPUBs"
+  "Library Cleanup"
 };
 }  // namespace
 
@@ -341,9 +339,6 @@ void Ao3LibrarySettingsActivity::activateIndex(int index) {
   } else if (index == 9) {
     showingCleanupConfirm = true;
     requestUpdate(true);
-  } else if (index == 10) {
-    auto handler = [this](const ActivityResult&) { requestUpdate(true); };
-    startActivityForResult(std::make_unique<Ao3RefreshActivity>(renderer, mappedInput), handler);
   }
 }
 

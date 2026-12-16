@@ -1,5 +1,4 @@
 #include "Ao3Librarian.h"
-#include "Ao3UpdateTracker.h"
 #include "BookStatus.h"
 #include "activities/Ao3ArchiveHelper.h"
 #include <memory>
@@ -12,6 +11,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstring>
+#include <cstdio>
 
 namespace {
 
@@ -781,17 +781,91 @@ void extractTagsFromAnchor(const char* anchor) {
   }
 };
 
+// AO3 Work-ID duplicate logging belongs to ordinary indexing, not to EPUB refresh.
+// Preserve the existing TSV schema and hashing across the rollback.
+constexpr char kDuplicateCandidatesPath[] = "/.crosspoint/ao3_duplicate_candidates.tsv";
+
+uint64_t hashWorkId(const std::string& workId) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char c : workId) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    return workId.empty() ? 0 : hash;
+}
+
+bool candidateLineMatches(const char* line, uint32_t wanted) {
+    unsigned long value = 0;
+    return sscanf(line, "%8lx", &value) == 1 && static_cast<uint32_t>(value) == wanted;
+}
+
+void recordDuplicateCandidate(const std::string& bookPath, const std::string& workId,
+                              const char* classification) {
+  const uint32_t candidateHash = static_cast<uint32_t>(std::hash<std::string>{}(bookPath));
+  if (Storage.exists(kDuplicateCandidatesPath)) {
+    HalFile existing;
+    if (Storage.openFileForRead("AO3R", kDuplicateCandidatesPath, existing)) {
+      char line[10] = {};
+      size_t len = 0;
+      while (existing.available()) {
+        const int raw = existing.read();
+        if (raw < 0) break;
+        if (raw == '\n' || raw == '\r') {
+          if (len) {
+            line[len] = '\0';
+            if (candidateLineMatches(line, candidateHash)) {
+              existing.close();
+              return;
+            }
+          }
+          len = 0;
+        } else if (len < 8) {
+          line[len++] = static_cast<char>(raw);
+        }
+      }
+      existing.close();
+    }
+  }
+  if (!Storage.exists(kDuplicateCandidatesPath)) {
+    HalFile created;
+    if (!Storage.openFileForWrite("AO3R", kDuplicateCandidatesPath, created)) return;
+    created.close();
+  }
+  HalFile file = Storage.open(kDuplicateCandidatesPath, O_RDWR);
+  if (!file) return;
+  file.seek(file.size());
+  const auto writeClean = [&file](const char* text) {
+    for (const char* p = text; p && *p; ++p) {
+      const char value = (*p == '\t' || *p == '\r' || *p == '\n') ? ' ' : *p;
+      file.write(&value, 1);
+    }
+  };
+  char hashText[10];
+  const int hashLen = snprintf(hashText, sizeof(hashText), "%08lx\t",
+                               static_cast<unsigned long>(candidateHash));
+  if (hashLen > 0) file.write(hashText, static_cast<size_t>(hashLen));
+  writeClean(classification ? classification : "same-work");
+  file.write("\t", 1);
+  writeClean(workId.c_str());
+  file.write("\t", 1);
+  writeClean(bookPath.c_str());
+  file.write("\n", 1);
+  file.close();
+}
+
+
 } // namespace
 
 bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchState,
                           const std::vector<uint64_t>* excludedWorkIds,
-                          bool* skippedByWorkId, uint64_t expectedWorkIdHash,
-                          std::string* actualWorkId, bool updateBaseline) {
+                          bool* skippedByWorkId) {
   if (skippedByWorkId) *skippedByWorkId = false;
   // Archived fics are intentionally outside the library; their sidecar filepath
   // is the restore origin. Never overwrite it — return true so callers don't
   // treat this as an indexing error.
-  if (Ao3ArchiveHelper::isInReadFolder(epub.getPath()) && !Ao3Paths::isInBookmarks(epub.getPath())) return true;
+  if (Ao3ArchiveHelper::isInReadFolder(epub.getPath()) &&
+      !Ao3Paths::isInBookmarks(epub.getPath()) &&
+      !Ao3Paths::isInRepositoryFolder(epub.getPath())) return true;
 
   const std::string infoPath = epub.getCachePath() + "/ao3_library_info";
 
@@ -828,16 +902,6 @@ bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchSt
   char scrapedRel2[32]   = {};
 
   if (!parseTitlePage(epub, *meta, scrapedWorkId, scrapedDate, scrapedFandom, scrapedRel1, scrapedRel2)) return false;
-  if (actualWorkId) *actualWorkId = scrapedWorkId;
-  // An EPUB with a different AO3 Work ID must not overwrite an existing
-  // index entry or its library sidecar. Do this before every disk mutation.
-  if (expectedWorkIdHash && !scrapedWorkId.empty() &&
-      Ao3UpdateTracker::hashWorkId(scrapedWorkId) != expectedWorkIdHash) {
-    Ao3UpdateTracker::recordDuplicateCandidate(epub.getPath(), scrapedWorkId,
-                                               "work-id-mismatch");
-    return false;
-  }
-
   strncpy(meta->filepath, epub.getPath().c_str(), 255);
 
   // Clean up "&amp;" in the title
@@ -872,7 +936,7 @@ bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchSt
   }
 
   if (excludedWorkIds && !scrapedWorkId.empty()) {
-    const uint64_t workIdHash = Ao3UpdateTracker::hashWorkId(scrapedWorkId);
+    const uint64_t workIdHash = hashWorkId(scrapedWorkId);
     if (std::binary_search(excludedWorkIds->begin(), excludedWorkIds->end(), workIdHash)) {
       std::string existingPath;
       uint64_t existingSize = 0;
@@ -905,7 +969,7 @@ bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchSt
                      (chaptersKnown && existingChapters != meta->chapterCount)))
               ? "updated-version"
               : "second-physical-copy";
-      Ao3UpdateTracker::recordDuplicateCandidate(epub.getPath(), scrapedWorkId, classification);
+      recordDuplicateCandidate(epub.getPath(), scrapedWorkId, classification);
       if (skippedByWorkId) *skippedByWorkId = true;
       return true;
     }
@@ -945,12 +1009,6 @@ bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchSt
     const char* destination = owner ? owner : Ao3Paths::indexPathFor(epub.getPath());
     if (!writeIndexRecord(rec, destination, batchState)) {
         return false;
-    }
-
-    if (updateBaseline && !Ao3UpdateTracker::capture(
-            epub.getPath(), scrapedWorkId.empty() ? epub.getAo3WorkId() : scrapedWorkId)) {
-      LOG_ERR("AO3L", "Could not save EPUB refresh baseline");
-      return false;
     }
 
     return true;
@@ -1264,7 +1322,7 @@ uint64_t readWorkIdHashForCache(uint32_t cacheHash) {
     serialization::readPod(f, completed);
     serialization::readString(f, workId);
     f.close();
-    return Ao3UpdateTracker::hashWorkId(workId);
+    return hashWorkId(workId);
 }
 }
 
