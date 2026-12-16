@@ -6,6 +6,7 @@ on:
 jobs:
   build-release-candidate:
     runs-on: ubuntu-latest
+
     strategy:
       fail-fast: false
       matrix:
@@ -20,6 +21,7 @@ jobs:
             asset: firmware-x4c.bin
           - pio_env: papermono-gh_release_rc
             asset: firmware-papermono.bin
+
     steps:
       - uses: actions/checkout@v6
         with:
@@ -28,6 +30,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.13'
+
+      - name: Validate AO3 customisations
+        run: python3 scripts/validate_ao3_customization.py
 
       - name: Install uv
         uses: astral-sh/setup-uv@v7
@@ -77,7 +82,7 @@ jobs:
         run: |
           if [ "${{ matrix.asset }}" != "firmware.bin" ]; then
             cp ".pio/build/${{ matrix.pio_env }}/firmware.bin" \
-              ".pio/build/${{ matrix.pio_env }}/${{ matrix.asset }}"
+               ".pio/build/${{ matrix.pio_env }}/${{ matrix.asset }}"
           fi
 
       - name: Upload Artifacts
