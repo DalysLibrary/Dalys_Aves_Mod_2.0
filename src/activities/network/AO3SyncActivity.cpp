@@ -7,12 +7,14 @@
 #include <I18n.h>
 #include <ZipFile.h>
 #include <Epub.h>
+#include <cstddef>
 
 #include "Ao3NewChaptersStore.h"
 #include "Ao3WipsStore.h"
 #include "Ao3LibraryMetadata.h"
 #include "Ao3MarkedForLaterStore.h"
 #include "BookStatus.h"
+#include "Ao3Librarian.h"
 #include "SilentRestart.h"
 
 #include "activities/network/WifiSelectionActivity.h"
@@ -388,7 +390,8 @@ void AO3SyncActivity::performDownload() {
                 {
                     HalFile f;
                     if (Storage.openFileForRead("AO3L", infoPath, f)) {
-                        hasMeta = (f.read((uint8_t*)meta.get(), sizeof(*meta)) == sizeof(*meta))
+                        hasMeta = (f.read((uint8_t*)meta.get(), sizeof(*meta)) >=
+                                   static_cast<int>(offsetof(Ao3LibraryMetadata, totalChapters)))
                                    && meta->isValid();
                         f.close();
                     }
@@ -436,6 +439,8 @@ void AO3SyncActivity::performDownload() {
                 MARKED_FOR_LATER_STORE.loadFromFile();
                 MARKED_FOR_LATER_STORE.removeByPath(bookPath);
                 MARKED_FOR_LATER_STORE.clearEntries();
+                Ao3Librarian::setRecordStatus(
+                    bookPath, static_cast<uint8_t>(BookStatus::NEW_CHAPTER_AVAILABLE));
             }
 
             state = AO3SyncState::UPDATE_SUCCESSFUL;

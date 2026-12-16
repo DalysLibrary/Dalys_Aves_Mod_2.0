@@ -43,10 +43,7 @@ class Ao3Librarian {
    */
   static bool scrape(const Epub& epub, bool force = false, BatchIndexState* batchState = nullptr,
                      const std::vector<uint64_t>* excludedWorkIds = nullptr,
-                     bool* skippedByWorkId = nullptr,
-                     uint64_t expectedWorkIdHash = 0,
-                     std::string* actualWorkId = nullptr,
-                     bool updateBaseline = true);
+                     bool* skippedByWorkId = nullptr);
 
   /**
    * @brief Reads the library info sidecar if it exists.
@@ -136,7 +133,8 @@ class Ao3Librarian {
    *        sidecar no longer exists on disk (e.g. book was moved/renamed).
    * @return Number of records tombstoned, or -1 on index open failure.
    */
-   static int sanitizeIndex(const char* indexPath = Ao3Paths::MAIN_INDEX);
+   static int sanitizeIndex(const char* indexPath = Ao3Paths::MAIN_INDEX,
+                            int* statusesResolved = nullptr);
 
  private:
   /**

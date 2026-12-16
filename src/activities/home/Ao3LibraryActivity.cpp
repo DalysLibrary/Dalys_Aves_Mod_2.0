@@ -12,7 +12,6 @@
 #include <new>
 
 #include "../../Ao3Librarian.h"
-#include "../../BookStatus.h"
 #include "../../Ao3SavedSearchStore.h"
 #include "../../Ao3Search.h"
 #include "../../Ao3TagMergeStore.h"
@@ -26,7 +25,6 @@
 #include "../util/KeyboardEntryActivity.h"
 #include "Ao3IndexActivity.h"
 #include "Ao3LibrarySettingsActivity.h"
-#include "Ao3RefreshActivity.h"
 #include "Ao3MarkedForLaterStore.h"
 #include "BookActionActivity.h"
 // Silent restart to Dashboard or AO3 Library, depending on the hint set by the activity that
@@ -570,12 +568,22 @@ void Ao3LibraryActivity::loop() {
 
     if (executeManagePanel) {
       if (managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR) {
+        // The secondary libraries do not scan a directory. Reindex one selected
+        // book via the native indexing path; never launch EPUB-change detection.
         screenState = ScreenState::LIBRARY;
-        auto handler = [this](const ActivityResult&) {
-          rebuildViewEntries();
-          requestUpdate(true);
-        };
-        startActivityForResult(std::make_unique<Ao3RefreshActivity>(renderer, mappedInput), handler);
+        if (selectorIndex < viewEntries.size()) {
+          std::string bookPath;
+          if (Ao3Librarian::readPathForHash(viewEntries[selectorIndex].cacheHash, bookPath)) {
+            auto handler = [this](const ActivityResult&) {
+              rebuildViewEntries();
+              requestUpdate(true);
+            };
+            startActivityForResult(std::make_unique<Ao3IndexActivity>(
+                renderer, mappedInput, Ao3IndexMode::SINGLE, bookPath,
+                false, false, mode_), handler);
+          }
+        }
+        requestUpdate(true);
       } else if (managePanelRowIndex == 0) {
         // "Index New Books" / "Reindex Bookmarks"
         bool hasFolder = (mode_ == Ao3LibraryMode::BOOKMARKS);
@@ -901,12 +909,12 @@ void Ao3LibraryActivity::renderManagePanel() {
 
   // Row definitions
   const char* rowLabels[2] = {
-      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" : "Refresh Updated EPUBs",
+      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" : "Reindex Selected Book",
       "Settings"};
   const char* rowDescs[2] = {
       mode_ == Ao3LibraryMode::REGULAR
           ? "Scan AO3 folder & find unindexed epubs"
-          : "Refresh changed metadata without moving books",
+          : "Rebuild metadata for the selected book",
       "Set AO3 folder & Filter mode"};
 
   const int firstRowY = panelY + 62;
@@ -1001,38 +1009,9 @@ void Ao3LibraryActivity::rebuildViewEntries() {
   viewEntries.reserve(std::min<uint16_t>(recordCount, MAX_LIBRARY_BOOKS));
 
   CompactIndexRecord rec;
-  // Use index flags for filtering. Resolve old unknown reading categories
-  // once and persist them; never write into over-capacity indexes.
-  const bool needReading = filterHashes.readingStatusMask != 0x07;
-  HalFile update;
   for (uint16_t i = 0; i < recordCount; i++) {
     if (f.read((uint8_t*)&rec, sizeof(rec)) != sizeof(rec)) break;
     if (rec.flags & AO3_FLAG_TOMBSTONE) continue;
-    if (needReading && (rec.flags & AO3_FLAG_READING_CATEGORY_MASK) == AO3_READING_CATEGORY_UNKNOWN) {
-      const std::string progressPath = "/.crosspoint/epub_" + std::to_string(rec.cacheHash) +
-                                       "/progress.bin";
-      HalFile progress;
-      uint8_t data[11] = {};
-      int count = 0;
-      if (Storage.openFileForRead("AO3L", progressPath, progress)) {
-        count = progress.read(data, sizeof(data));
-        progress.close();
-      }
-      BookStatus status = (rec.flags & AO3_FLAG_FINISHED) ? BookStatus::FINISHED : BookStatus::START;
-      if (count == 7) status = static_cast<BookStatus>(data[6]);
-      else if (count == 11) status = static_cast<BookStatus>(data[10]);
-      uint8_t category = AO3_READING_CATEGORY_UNREAD;
-      if (status == BookStatus::FINISHED) category = AO3_READING_CATEGORY_FINISHED;
-      else if (status == BookStatus::READING || status == BookStatus::WAITING_FOR_CHAPTER ||
-               status == BookStatus::NEW_CHAPTER_AVAILABLE) category = AO3_READING_CATEGORY_READING;
-      rec.flags = (rec.flags & ~AO3_FLAG_READING_CATEGORY_MASK) | category;
-      // Open the writable handle only if an older record needs upgrading.
-      // Keep the index read stream independent of the write offset.
-      if (!readOnlyIndex_) {
-        if (!update) update = Storage.open(indexPath, O_RDWR);
-        if (update && update.seek(offsetOf(i))) update.write(&rec, sizeof(rec));
-      }
-    }
     ViewEntry v = buildViewEntry(rec);
     if (filterPanel.passesFilter(v, filterHashes) &&
         filterPanel.matchesSearch(rec, searchFilters) &&
@@ -1042,7 +1021,6 @@ void Ao3LibraryActivity::rebuildViewEntries() {
     yield();
   }
   f.close();
-  if (update) update.close();
 
   filterPanel.sortEntries(viewEntries);
   indexState = IndexState::OK;

@@ -1,0 +1,1101 @@
+diff --git a/AVESO3_CUSTOMIZATION_MANIFEST.md b/AVESO3_CUSTOMIZATION_MANIFEST.md
+index 8e2bae2..556a2bc 100644
+--- a/AVESO3_CUSTOMIZATION_MANIFEST.md
++++ b/AVESO3_CUSTOMIZATION_MANIFEST.md
+@@ -14,9 +14,9 @@ Foundation: official `AvesO3-PinUIRestyle` source supplied by the user. The olde
+ - The native filter panel adds Unread, Reading, and Finished. `START` and `MARKED_FOR_LATER` map to Unread; `READING`, `WAITING_FOR_CHAPTER`, and `NEW_CHAPTER_AVAILABLE` map to Reading; `FINISHED` maps to Finished. Upstream WIP transitions are unchanged.
+ - Native search adds an Additional Tags scope backed by a streaming, read-only scan of `/.crosspoint/ao3_tag_text.tsv`. Full PC-generated rows are not shortened or rebuilt. Duplicate rows are deduplicated in search results and obsolete hashes cannot match a current index entry.
+ - Unsupported EPUBs found by Main indexing are moved to `/Skipped AO3` with relative paths preserved. Damaged EPUB repair, download-again fallback, and batch continuation are retained.
+-- `Refresh Updated EPUBs` is separate from Library Cleanup. It scans all three indexes, uses file size and modification time snapshots in each `/.crosspoint/epub_<hash>/ao3_refresh.bin`, consumes explicit pending markers from AvesO3 update paths, verifies stable Work ID when a baseline exists, refreshes only changed metadata in the owning index, preserves progress/status/membership, and invalidates content-derived caches only.
++- `Refresh Updated EPUBs` and its snapshot/pending-marker tracking have been removed. Main, Bookmarks and Repository retain explicit single-book reindexing. Work-ID duplicate classification and its TSV report remain independent of refresh.
+ - End-of-book Bookmark, Finished, Archive, Move to Read, AO3 page, series, and update actions remain on the screen. Only Go Home performs home navigation. The centered reminder is exactly: `Remember to leave kudos and a comment on the AO3 story page. :)`
+-- Main-only automatic folder indexing is preserved. Bookmarks and Repository are not auto-scanned; they are changed by explicit membership actions and maintenance. Their normal browsing, filters, navigation, and refresh operation remain available.
++- Main-only automatic folder indexing is preserved. Bookmarks and Repository are not auto-scanned; they are changed by explicit membership actions and maintenance. Their normal browsing, filters, navigation, and manual reindex operation remain available.
+ - The upstream `swapNavButtons` preference, hardware navigation, and filter Back/left-edge behavior remain intact. The Settings row is disabled in secondary-library management views.
+ 
+ ## Validation
+@@ -30,6 +30,6 @@ pio run -e default
+ pio run -e x4pro
+ ```
+ 
+-The static contract validator and host syntax/tests for the new core headers, snapshot tracker, and streaming TSV matcher were run in the delivery environment. Full PlatformIO builds and repository formatting require PlatformIO, the pinned FreeInk submodule, and clang-format 21; those tools were unavailable in the delivery container and must be run before merging.
++The rollback static contract validator was run in the delivery environment. Full PlatformIO builds and hardware regression tests were not run here; run them on your configured toolchain before merging.
+ 
+-Hardware checks remain required for Main auto-indexing, index-only transfers, optional movement, over-capacity read-only browsing, all four orientations, update refresh, and internal/PSRAM heap headroom.
++Hardware checks remain required for Main auto-indexing, index-only transfers, optional movement, over-capacity read-only browsing, all four orientations, manual reindex, and internal/PSRAM heap headroom.
+diff --git a/scripts/validate_ao3_customization.py b/scripts/validate_ao3_customization.py
+index 52a3c20..10f73ff 100644
+--- a/scripts/validate_ao3_customization.py
++++ b/scripts/validate_ao3_customization.py
+@@ -29,7 +29,6 @@ settings = text("src/activities/home/Ao3LibrarySettingsActivity.cpp")
+ archive = text("src/activities/Ao3ArchiveHelper.cpp")
+ end = text("src/activities/reader/Ao3EndOfBookActivity.cpp")
+ home = text("src/activities/home/HomeActivity.cpp")
+-refresh = text("src/activities/home/Ao3RefreshActivity.cpp")
+ tag_search = text("src/Ao3TagTextSearch.cpp")
+ receive = text("src/activities/network/Ao3ReceiveActivity.cpp")
+ sync = text("src/activities/network/AO3SyncActivity.cpp")
+@@ -49,7 +48,8 @@ require("unsupported EPUBs move to Skipped AO3", 'archiveRoot = "/Skipped AO3"'
+ require("damaged EPUB repair and download-again handling remain", all(token in indexer for token in (
+     "patchZipHeaders", "salvageDamaged", "moveToDownloadAgain", "DIR_REPAIR")))
+ require("reading filter has Unread Reading Finished", all(token in filter_cpp for token in (
+-    '"Unread"', '"Reading"', '"Finished"', "WAITING_FOR_CHAPTER", "NEW_CHAPTER_AVAILABLE")))
++    '"Unread"', '"Reading"', '"Finished"')) and all(token in librarian for token in (
++    "WAITING_FOR_CHAPTER", "NEW_CHAPTER_AVAILABLE")))
+ require("Additional Tags uses streaming TSV search", "Ao3TagTextSearch::collectMatches" in filter_cpp and
+         "while (file.available())" in tag_search)
+ require("TSV is not rewritten or reduced to compact tags", "openFileForWrite" not in tag_search)
+@@ -62,19 +62,19 @@ require("Archive and Move to Read are separate end-of-book actions", "ROW_ARCHIV
+ require("only Go Home invokes home navigation", "activityManager.goHome" not in end)
+ require("exact centered kudos reminder is preserved", "Remember to leave kudos and a comment on the AO3 story page. :)" in end and
+         "bannerStyle.align = fui::TextAlign::Center" in end)
+-require("Refresh Updated EPUBs is separate from cleanup", "Refresh Updated EPUBs" in settings and
+-        "sanitizeIndex" in settings and "Ao3RefreshActivity" in settings)
+-require("refresh covers all three indexes", all(token in refresh for token in (
+-    "Ao3Paths::MAIN_INDEX", "Ao3Paths::BOOKMARKS_INDEX", "Ao3Paths::REPOSITORY_INDEX")))
+-require("Aves update paths mark metadata refresh pending", "Ao3UpdateTracker::markChanged" in receive and
+-        "Ao3UpdateTracker::markChanged" in sync)
++require("EPUB refresh tools and trackers have been removed", "Ao3RefreshActivity" not in library and
++        "Ao3RefreshActivity" not in settings and "Refresh Updated EPUBs" not in settings and
++        "Ao3UpdateTracker" not in librarian and "Ao3UpdateTracker" not in receive and
++        "Ao3UpdateTracker" not in sync)
++require("manual reindex in secondary libraries uses native indexing", "Reindex Selected Book" in library and
++        "Ao3IndexMode::SINGLE" in library and "mode_), handler" in library)
+ require("Repository is available from Home", "onRepositoryOpen" in home and "AO3 Repository" in home)
+ require("secondary settings action is disabled", "executeManagePanel = mode_ == Ao3LibraryMode::REGULAR" in library and
+         "enabled = i == 0 || mode_ == Ao3LibraryMode::REGULAR" in library)
+ require("auto folder indexing is Main-only", "mode_ == Ao3LibraryMode::REGULAR && autoIndexOnOpen_" in library)
+-require("secondary management runs refresh, not folder indexing",
++require("secondary management uses selected-book indexing",
+         "managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR" in library and
+-        "std::make_unique<Ao3RefreshActivity>" in library)
++        "std::make_unique<Ao3IndexActivity>" in library)
+ require("upstream swapNavButtons preference remains", "swapNavButtons && screenState" in library)
+ require("filter left-edge/back handling remains", "Button::Back" in filter_cpp)
+ 
+diff --git a/src/Ao3Librarian.cpp b/src/Ao3Librarian.cpp
+index 1fd52bd..a28e303 100644
+--- a/src/Ao3Librarian.cpp
++++ b/src/Ao3Librarian.cpp
+@@ -1,5 +1,4 @@
+ #include "Ao3Librarian.h"
+-#include "Ao3UpdateTracker.h"
+ #include "BookStatus.h"
+ #include "activities/Ao3ArchiveHelper.h"
+ #include <memory>
+@@ -12,6 +11,7 @@
+ #include <cctype>
+ #include <cstddef>
+ #include <cstring>
++#include <cstdio>
+ 
+ namespace {
+ 
+@@ -781,17 +781,91 @@ void extractTagsFromAnchor(const char* anchor) {
+   }
+ };
+ 
++// AO3 Work-ID duplicate logging belongs to ordinary indexing, not to EPUB refresh.
++// Preserve the existing TSV schema and hashing across the rollback.
++constexpr char kDuplicateCandidatesPath[] = "/.crosspoint/ao3_duplicate_candidates.tsv";
++
++uint64_t hashWorkId(const std::string& workId) {
++    uint64_t hash = 1469598103934665603ULL;
++    for (const unsigned char c : workId) {
++        hash ^= c;
++        hash *= 1099511628211ULL;
++    }
++    return workId.empty() ? 0 : hash;
++}
++
++bool candidateLineMatches(const char* line, uint32_t wanted) {
++    unsigned long value = 0;
++    return sscanf(line, "%8lx", &value) == 1 && static_cast<uint32_t>(value) == wanted;
++}
++
++void recordDuplicateCandidate(const std::string& bookPath, const std::string& workId,
++                              const char* classification) {
++  const uint32_t candidateHash = static_cast<uint32_t>(std::hash<std::string>{}(bookPath));
++  if (Storage.exists(kDuplicateCandidatesPath)) {
++    HalFile existing;
++    if (Storage.openFileForRead("AO3R", kDuplicateCandidatesPath, existing)) {
++      char line[10] = {};
++      size_t len = 0;
++      while (existing.available()) {
++        const int raw = existing.read();
++        if (raw < 0) break;
++        if (raw == '\n' || raw == '\r') {
++          if (len) {
++            line[len] = '\0';
++            if (candidateLineMatches(line, candidateHash)) {
++              existing.close();
++              return;
++            }
++          }
++          len = 0;
++        } else if (len < 8) {
++          line[len++] = static_cast<char>(raw);
++        }
++      }
++      existing.close();
++    }
++  }
++  if (!Storage.exists(kDuplicateCandidatesPath)) {
++    HalFile created;
++    if (!Storage.openFileForWrite("AO3R", kDuplicateCandidatesPath, created)) return;
++    created.close();
++  }
++  HalFile file = Storage.open(kDuplicateCandidatesPath, O_RDWR);
++  if (!file) return;
++  file.seek(file.size());
++  const auto writeClean = [&file](const char* text) {
++    for (const char* p = text; p && *p; ++p) {
++      const char value = (*p == '\t' || *p == '\r' || *p == '\n') ? ' ' : *p;
++      file.write(&value, 1);
++    }
++  };
++  char hashText[10];
++  const int hashLen = snprintf(hashText, sizeof(hashText), "%08lx\t",
++                               static_cast<unsigned long>(candidateHash));
++  if (hashLen > 0) file.write(hashText, static_cast<size_t>(hashLen));
++  writeClean(classification ? classification : "same-work");
++  file.write("\t", 1);
++  writeClean(workId.c_str());
++  file.write("\t", 1);
++  writeClean(bookPath.c_str());
++  file.write("\n", 1);
++  file.close();
++}
++
++
+ } // namespace
+ 
+ bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchState,
+                           const std::vector<uint64_t>* excludedWorkIds,
+-                          bool* skippedByWorkId, uint64_t expectedWorkIdHash,
+-                          std::string* actualWorkId, bool updateBaseline) {
++                          bool* skippedByWorkId) {
+   if (skippedByWorkId) *skippedByWorkId = false;
+   // Archived fics are intentionally outside the library; their sidecar filepath
+   // is the restore origin. Never overwrite it — return true so callers don't
+   // treat this as an indexing error.
+-  if (Ao3ArchiveHelper::isInReadFolder(epub.getPath()) && !Ao3Paths::isInBookmarks(epub.getPath())) return true;
++  if (Ao3ArchiveHelper::isInReadFolder(epub.getPath()) &&
++      !Ao3Paths::isInBookmarks(epub.getPath()) &&
++      !Ao3Paths::isInRepositoryFolder(epub.getPath())) return true;
+ 
+   const std::string infoPath = epub.getCachePath() + "/ao3_library_info";
+ 
+@@ -828,16 +902,6 @@ bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchSt
+   char scrapedRel2[32]   = {};
+ 
+   if (!parseTitlePage(epub, *meta, scrapedWorkId, scrapedDate, scrapedFandom, scrapedRel1, scrapedRel2)) return false;
+-  if (actualWorkId) *actualWorkId = scrapedWorkId;
+-  // An EPUB with a different AO3 Work ID must not overwrite an existing
+-  // index entry or its library sidecar. Do this before every disk mutation.
+-  if (expectedWorkIdHash && !scrapedWorkId.empty() &&
+-      Ao3UpdateTracker::hashWorkId(scrapedWorkId) != expectedWorkIdHash) {
+-    Ao3UpdateTracker::recordDuplicateCandidate(epub.getPath(), scrapedWorkId,
+-                                               "work-id-mismatch");
+-    return false;
+-  }
+-
+   strncpy(meta->filepath, epub.getPath().c_str(), 255);
+ 
+   // Clean up "&amp;" in the title
+@@ -872,7 +936,7 @@ bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchSt
+   }
+ 
+   if (excludedWorkIds && !scrapedWorkId.empty()) {
+-    const uint64_t workIdHash = Ao3UpdateTracker::hashWorkId(scrapedWorkId);
++    const uint64_t workIdHash = hashWorkId(scrapedWorkId);
+     if (std::binary_search(excludedWorkIds->begin(), excludedWorkIds->end(), workIdHash)) {
+       std::string existingPath;
+       uint64_t existingSize = 0;
+@@ -905,7 +969,7 @@ bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchSt
+                      (chaptersKnown && existingChapters != meta->chapterCount)))
+               ? "updated-version"
+               : "second-physical-copy";
+-      Ao3UpdateTracker::recordDuplicateCandidate(epub.getPath(), scrapedWorkId, classification);
++      recordDuplicateCandidate(epub.getPath(), scrapedWorkId, classification);
+       if (skippedByWorkId) *skippedByWorkId = true;
+       return true;
+     }
+@@ -947,12 +1011,6 @@ bool Ao3Librarian::scrape(const Epub& epub, bool force, BatchIndexState* batchSt
+         return false;
+     }
+ 
+-    if (updateBaseline && !Ao3UpdateTracker::capture(
+-            epub.getPath(), scrapedWorkId.empty() ? epub.getAo3WorkId() : scrapedWorkId)) {
+-      LOG_ERR("AO3L", "Could not save EPUB refresh baseline");
+-      return false;
+-    }
+-
+     return true;
+   }
+   return false;
+@@ -1264,7 +1322,7 @@ uint64_t readWorkIdHashForCache(uint32_t cacheHash) {
+     serialization::readPod(f, completed);
+     serialization::readString(f, workId);
+     f.close();
+-    return Ao3UpdateTracker::hashWorkId(workId);
++    return hashWorkId(workId);
+ }
+ }
+ 
+diff --git a/src/Ao3Librarian.h b/src/Ao3Librarian.h
+index 3ffd333..a41876f 100644
+--- a/src/Ao3Librarian.h
++++ b/src/Ao3Librarian.h
+@@ -43,10 +43,7 @@ class Ao3Librarian {
+    */
+   static bool scrape(const Epub& epub, bool force = false, BatchIndexState* batchState = nullptr,
+                      const std::vector<uint64_t>* excludedWorkIds = nullptr,
+-                     bool* skippedByWorkId = nullptr,
+-                     uint64_t expectedWorkIdHash = 0,
+-                     std::string* actualWorkId = nullptr,
+-                     bool updateBaseline = true);
++                     bool* skippedByWorkId = nullptr);
+ 
+   /**
+    * @brief Reads the library info sidecar if it exists.
+diff --git a/src/Ao3UpdateTracker.cpp b/src/Ao3UpdateTracker.cpp
+deleted file mode 100644
+index a1d9f26..0000000
+--- a/src/Ao3UpdateTracker.cpp
++++ /dev/null
+@@ -1,346 +0,0 @@
+-#include "Ao3UpdateTracker.h"
+-
+-#include <Arduino.h>
+-#include <HalStorage.h>
+-#include <Logging.h>
+-#include <Serialization.h>
+-
+-#include <algorithm>
+-#include <cstddef>
+-#include <cstdio>
+-#include <cstring>
+-#include <functional>
+-
+-namespace {
+-
+-constexpr char kPendingPath[] = "/.crosspoint/ao3_refresh_pending.tsv";
+-constexpr char kCandidatePath[] = "/.crosspoint/ao3_duplicate_candidates.tsv";
+-constexpr uint8_t kSnapshotVersion = 2;
+-
+-#pragma pack(push, 1)
+-struct SnapshotFile {
+-  char magic[4];
+-  uint8_t version;
+-  uint64_t fileSize;
+-  uint32_t modificationTime;
+-  uint64_t workIdHash;
+-  uint32_t contentSample;  // v2; v1 records end before this field
+-};
+-#pragma pack(pop)
+-
+-std::string cachePathFor(const std::string& path) {
+-  const uint32_t hash = static_cast<uint32_t>(std::hash<std::string>{}(path));
+-  return "/.crosspoint/epub_" + std::to_string(hash);
+-}
+-
+-uint32_t pathHash(const std::string& path) {
+-  return static_cast<uint32_t>(std::hash<std::string>{}(path));
+-}
+-
+-// Sample three small, separated regions. This catches same-size, same-timestamp
+-// replacements without decompressing the EPUB (SD/FAT mtimes can be coarse).
+-// Zero is reserved for legacy snapshots; return false on incomplete reads.
+-bool sampleFile(HalFile& file, uint64_t size, uint32_t& hash) {
+-  uint32_t h = 2166136261u;
+-  uint8_t bytes[256];
+-  const uint64_t offsets[] = {0, size > sizeof(bytes) ? (size - sizeof(bytes)) / 2 : 0,
+-                               size > sizeof(bytes) ? size - sizeof(bytes) : 0};
+-  const size_t count = static_cast<size_t>(std::min<uint64_t>(size, sizeof(bytes)));
+-  for (uint64_t offset : offsets) {
+-    if (!file.seek(offset) || file.read(bytes, count) != static_cast<int>(count)) return false;
+-    for (size_t i = 0; i < count; ++i) {
+-      h ^= bytes[i];
+-      h *= 16777619u;
+-    }
+-  }
+-  hash = h ? h : 1;
+-  return true;
+-}
+-
+-bool readCurrent(const std::string& path, Ao3UpdateTracker::Snapshot& snapshot,
+-                 bool withSample = true) {
+-  HalFile file;
+-  if (!Storage.openFileForRead("AO3R", path, file)) return false;
+-  snapshot.fileSize = file.fileSize64();
+-  snapshot.modificationTime = file.modificationTime();
+-  const bool ok = !withSample || sampleFile(file, snapshot.fileSize, snapshot.contentSample);
+-  file.close();
+-  return ok;
+-}
+-
+-bool lineMatches(const char* line, uint32_t wanted) {
+-  unsigned long value = 0;
+-  return sscanf(line, "%8lx", &value) == 1 && static_cast<uint32_t>(value) == wanted;
+-}
+-
+-}  // namespace
+-
+-namespace Ao3UpdateTracker {
+-
+-uint64_t hashWorkId(const std::string& workId) {
+-  uint64_t hash = 1469598103934665603ULL;
+-  for (const unsigned char c : workId) {
+-    hash ^= c;
+-    hash *= 1099511628211ULL;
+-  }
+-  return workId.empty() ? 0 : hash;
+-}
+-
+-bool readSnapshot(const std::string& bookPath, Snapshot& snapshot) {
+-  HalFile file;
+-  if (!Storage.openFileForRead("AO3R", cachePathFor(bookPath) + "/ao3_refresh.bin", file)) return false;
+-  SnapshotFile stored{};
+-  const size_t read = file.read(&stored, sizeof(stored));
+-  const bool ok = memcmp(stored.magic, "A3RF", 4) == 0 &&
+-                  ((stored.version == 1 && read == offsetof(SnapshotFile, contentSample)) ||
+-                   (stored.version == kSnapshotVersion && read == sizeof(stored)));
+-  file.close();
+-  if (!ok) return false;
+-  snapshot.fileSize = stored.fileSize;
+-  snapshot.modificationTime = stored.modificationTime;
+-  snapshot.workIdHash = stored.workIdHash;
+-  snapshot.contentSample = stored.version == kSnapshotVersion ? stored.contentSample : 0;
+-  return true;
+-}
+-
+-bool capture(const std::string& bookPath, const std::string& workId) {
+-  Snapshot current;
+-  if (!readCurrent(bookPath, current)) return false;
+-  current.workIdHash = hashWorkId(workId);
+-  const std::string cache = cachePathFor(bookPath);
+-  Storage.mkdir(cache.c_str(), true);
+-  HalFile file;
+-  const std::string temporary = cache + "/ao3_refresh.tmp";
+-  if (!Storage.openFileForWrite("AO3R", temporary, file)) return false;
+-  SnapshotFile stored{{'A', '3', 'R', 'F'}, kSnapshotVersion, current.fileSize,
+-                      current.modificationTime, current.workIdHash, current.contentSample};
+-  const bool ok = file.write(&stored, sizeof(stored)) == sizeof(stored);
+-  file.close();
+-  if (ok && Storage.replaceFile(temporary.c_str(), (cache + "/ao3_refresh.bin").c_str()))
+-    return true;
+-  Storage.remove(temporary.c_str());
+-  return false;
+-}
+-
+-bool captureCached(const std::string& bookPath) {
+-  std::string workId;
+-  HalFile cached;
+-  if (Storage.openFileForRead("AO3R", cachePathFor(bookPath) + "/ao3-info.bin", cached)) {
+-    if (cached.size() >= 9) {
+-      bool completed = false;
+-      if (serialization::tryReadPod(cached, completed)) {
+-        // Bound the serialized Work ID length on corrupt sidecars.
+-        serialization::tryReadString(cached, workId, 64);
+-      }
+-    }
+-    cached.close();
+-  }
+-  return capture(bookPath, workId);
+-}
+-
+-bool needsRefresh(const std::string& bookPath, Snapshot& snapshot, bool& baselineMissing,
+-                  bool explicitlyMarked) {
+-  baselineMissing = !readSnapshot(bookPath, snapshot);
+-  if (explicitlyMarked) return true;
+-  Snapshot current;
+-  // Failed stats must never be mistaken for an unchanged book.
+-  if (!readCurrent(bookPath, current, false)) return true;
+-  if (baselineMissing) {
+-    // An indexed book already has a metadata sidecar. Its modification time
+-    // cannot be compared to the source file: extracted/migrated EPUBs commonly
+-    // have newer mtimes than metadata. Establish the first baseline cheaply.
+-    // A replacement made before the first baseline cannot be inferred without
+-    // prior file evidence; explicit transfer marks still take priority above.
+-    return !Storage.exists((cachePathFor(bookPath) + "/ao3_library_info").c_str());
+-  }
+-  if (current.fileSize != snapshot.fileSize ||
+-      (current.modificationTime != 0 && snapshot.modificationTime != 0 &&
+-       current.modificationTime != snapshot.modificationTime)) return true;
+-  if (!snapshot.contentSample) return false;  // v1 baseline: upgrade on scan
+-  // Read only short fixed-size samples when the cheap attributes are equal.
+-  if (!readCurrent(bookPath, current)) return true;
+-  return current.contentSample != snapshot.contentSample;
+-}
+-
+-void loadMarkedHashes(std::vector<uint32_t>& hashes) {
+-  hashes.clear();
+-  HalFile f;
+-  if (!Storage.openFileForRead("AO3R", kPendingPath, f)) return;
+-  char line[16] = {};
+-  size_t len = 0;
+-  auto consume = [&]() {
+-    if (!len) return;
+-    line[len] = '\0';
+-    unsigned long value = 0;
+-    if (sscanf(line, "%8lx", &value) == 1) hashes.push_back(static_cast<uint32_t>(value));
+-    len = 0;
+-  };
+-  uint8_t buffer[256];
+-  while (f.available()) {
+-    const int count = f.read(buffer, sizeof(buffer));
+-    if (count <= 0) break;
+-    for (int i = 0; i < count; ++i) {
+-      const char value = static_cast<char>(buffer[i]);
+-      if (value == '\n' || value == '\r') consume();
+-      else if (len + 1 < sizeof(line)) line[len++] = value;
+-    }
+-  }
+-  consume();
+-  f.close();
+-  std::sort(hashes.begin(), hashes.end());
+-  hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
+-}
+-
+-void markChanged(const std::string& bookPath) {
+-  if (isMarkedChanged(bookPath)) return;
+-  if (!Storage.exists(kPendingPath)) {
+-    HalFile created;
+-    if (!Storage.openFileForWrite("AO3R", kPendingPath, created)) return;
+-    created.close();
+-  }
+-  HalFile file = Storage.open(kPendingPath, O_RDWR);
+-  if (!file) return;
+-  file.seek(file.size());
+-  char line[10];
+-  const int len = snprintf(line, sizeof(line), "%08lx\n", static_cast<unsigned long>(pathHash(bookPath)));
+-  if (len > 0) file.write(line, static_cast<size_t>(len));
+-  file.close();
+-}
+-
+-bool isMarkedChanged(const std::string& bookPath) {
+-  HalFile file;
+-  if (!Storage.openFileForRead("AO3R", kPendingPath, file)) return false;
+-  const uint32_t wanted = pathHash(bookPath);
+-  char line[16] = {};
+-  size_t len = 0;
+-  bool found = false;
+-  while (file.available() && !found) {
+-    const int value = file.read();
+-    if (value < 0) break;
+-    if (value == '\n' || value == '\r') {
+-      if (len) {
+-        line[len] = '\0';
+-        found = lineMatches(line, wanted);
+-        len = 0;
+-      }
+-    } else if (len + 1 < sizeof(line)) {
+-      line[len++] = static_cast<char>(value);
+-    }
+-  }
+-  if (!found && len) {
+-    line[len] = '\0';
+-    found = lineMatches(line, wanted);
+-  }
+-  file.close();
+-  return found;
+-}
+-
+-void clearChanged(const std::string& bookPath) {
+-  if (!Storage.exists(kPendingPath)) return;
+-  constexpr char kTempPath[] = "/.crosspoint/ao3_refresh_pending.tmp";
+-  const uint32_t wanted = pathHash(bookPath);
+-  HalFile in;
+-  HalFile out;
+-  if (!Storage.openFileForRead("AO3R", kPendingPath, in) ||
+-      !Storage.openFileForWrite("AO3R", kTempPath, out)) {
+-    if (in) in.close();
+-    if (out) out.close();
+-    Storage.remove(kTempPath);
+-    return;
+-  }
+-  char line[16] = {};
+-  size_t len = 0;
+-  bool writeOk = true;
+-  const auto flushLine = [&]() {
+-    if (!len) return;
+-    line[len] = '\0';
+-    if (!lineMatches(line, wanted)) {
+-      writeOk = (out.write(line, len) == len && out.write("\n", 1) == 1) && writeOk;
+-    }
+-    len = 0;
+-  };
+-  uint8_t buffer[256];
+-  while (in.available()) {
+-    const int count = in.read(buffer, sizeof(buffer));
+-    if (count <= 0) {
+-      writeOk = false;
+-      break;
+-    }
+-    for (int i = 0; i < count; ++i) {
+-      const char value = static_cast<char>(buffer[i]);
+-      if (value == '\n' || value == '\r') flushLine();
+-      else if (len + 1 < sizeof(line)) line[len++] = value;
+-    }
+-  }
+-  flushLine();
+-  in.close();
+-  out.close();
+-  if (!writeOk || !Storage.replaceFile(kTempPath, kPendingPath)) {
+-    LOG_ERR("AO3R", "Could not replace refresh-pending file");
+-    Storage.remove(kTempPath);
+-  }
+-}
+-
+-void invalidateContentCache(const std::string& bookPath) {
+-  const std::string cache = cachePathFor(bookPath);
+-  Storage.remove((cache + "/book.bin").c_str());
+-  Storage.removeDir((cache + "/sections").c_str());
+-  Storage.removeDir((cache + "/html").c_str());
+-  Storage.remove((cache + "/cover.bmp").c_str());
+-}
+-
+-void recordDuplicateCandidate(const std::string& bookPath, const std::string& workId,
+-                              const char* classification) {
+-  const uint32_t candidateHash = pathHash(bookPath);
+-  if (Storage.exists(kCandidatePath)) {
+-    HalFile existing;
+-    if (Storage.openFileForRead("AO3R", kCandidatePath, existing)) {
+-      char line[10] = {};
+-      size_t len = 0;
+-      while (existing.available()) {
+-        const int raw = existing.read();
+-        if (raw < 0) break;
+-        if (raw == '\n' || raw == '\r') {
+-          if (len) {
+-            line[len] = '\0';
+-            if (lineMatches(line, candidateHash)) {
+-              existing.close();
+-              return;
+-            }
+-          }
+-          len = 0;
+-        } else if (len < 8) {
+-          line[len++] = static_cast<char>(raw);
+-        }
+-      }
+-      existing.close();
+-    }
+-  }
+-  if (!Storage.exists(kCandidatePath)) {
+-    HalFile created;
+-    if (!Storage.openFileForWrite("AO3R", kCandidatePath, created)) return;
+-    created.close();
+-  }
+-  HalFile file = Storage.open(kCandidatePath, O_RDWR);
+-  if (!file) return;
+-  file.seek(file.size());
+-  const auto writeClean = [&file](const char* text) {
+-    for (const char* p = text; p && *p; ++p) {
+-      const char value = (*p == '\t' || *p == '\r' || *p == '\n') ? ' ' : *p;
+-      file.write(&value, 1);
+-    }
+-  };
+-  char hashText[10];
+-  const int hashLen = snprintf(hashText, sizeof(hashText), "%08lx\t",
+-                               static_cast<unsigned long>(candidateHash));
+-  if (hashLen > 0) file.write(hashText, static_cast<size_t>(hashLen));
+-  writeClean(classification ? classification : "same-work");
+-  file.write("\t", 1);
+-  writeClean(workId.c_str());
+-  file.write("\t", 1);
+-  writeClean(bookPath.c_str());
+-  file.write("\n", 1);
+-  file.close();
+-}
+-
+-}  // namespace Ao3UpdateTracker
+diff --git a/src/Ao3UpdateTracker.h b/src/Ao3UpdateTracker.h
+deleted file mode 100644
+index 390182f..0000000
+--- a/src/Ao3UpdateTracker.h
++++ /dev/null
+@@ -1,30 +0,0 @@
+-#pragma once
+-
+-#include <cstdint>
+-#include <string>
+-#include <vector>
+-
+-namespace Ao3UpdateTracker {
+-
+-struct Snapshot {
+-  uint64_t fileSize = 0;
+-  uint32_t modificationTime = 0;
+-  uint64_t workIdHash = 0;
+-  uint32_t contentSample = 0;  // 0 for old (v1) baselines
+-};
+-
+-uint64_t hashWorkId(const std::string& workId);
+-bool readSnapshot(const std::string& bookPath, Snapshot& snapshot);
+-bool capture(const std::string& bookPath, const std::string& workId);
+-bool captureCached(const std::string& bookPath);
+-bool needsRefresh(const std::string& bookPath, Snapshot& snapshot, bool& baselineMissing,
+-                  bool explicitlyMarked);
+-void loadMarkedHashes(std::vector<uint32_t>& hashes);
+-void markChanged(const std::string& bookPath);
+-bool isMarkedChanged(const std::string& bookPath);
+-void clearChanged(const std::string& bookPath);
+-void invalidateContentCache(const std::string& bookPath);
+-void recordDuplicateCandidate(const std::string& bookPath, const std::string& workId,
+-                              const char* classification);
+-
+-}  // namespace Ao3UpdateTracker
+diff --git a/src/activities/home/Ao3LibraryActivity.cpp b/src/activities/home/Ao3LibraryActivity.cpp
+index 6795948..11455c6 100644
+--- a/src/activities/home/Ao3LibraryActivity.cpp
++++ b/src/activities/home/Ao3LibraryActivity.cpp
+@@ -25,7 +25,6 @@
+ #include "../util/KeyboardEntryActivity.h"
+ #include "Ao3IndexActivity.h"
+ #include "Ao3LibrarySettingsActivity.h"
+-#include "Ao3RefreshActivity.h"
+ #include "Ao3MarkedForLaterStore.h"
+ #include "BookActionActivity.h"
+ // Silent restart to Dashboard or AO3 Library, depending on the hint set by the activity that
+@@ -569,12 +568,22 @@ void Ao3LibraryActivity::loop() {
+ 
+     if (executeManagePanel) {
+       if (managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR) {
++        // The secondary libraries do not scan a directory. Reindex one selected
++        // book via the native indexing path; never launch EPUB-change detection.
+         screenState = ScreenState::LIBRARY;
+-        auto handler = [this](const ActivityResult&) {
+-          rebuildViewEntries();
+-          requestUpdate(true);
+-        };
+-        startActivityForResult(std::make_unique<Ao3RefreshActivity>(renderer, mappedInput), handler);
++        if (selectorIndex < viewEntries.size()) {
++          std::string bookPath;
++          if (Ao3Librarian::readPathForHash(viewEntries[selectorIndex].cacheHash, bookPath)) {
++            auto handler = [this](const ActivityResult&) {
++              rebuildViewEntries();
++              requestUpdate(true);
++            };
++            startActivityForResult(std::make_unique<Ao3IndexActivity>(
++                renderer, mappedInput, Ao3IndexMode::SINGLE, bookPath,
++                false, false, mode_), handler);
++          }
++        }
++        requestUpdate(true);
+       } else if (managePanelRowIndex == 0) {
+         // "Index New Books" / "Reindex Bookmarks"
+         bool hasFolder = (mode_ == Ao3LibraryMode::BOOKMARKS);
+@@ -900,12 +909,12 @@ void Ao3LibraryActivity::renderManagePanel() {
+ 
+   // Row definitions
+   const char* rowLabels[2] = {
+-      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" : "Refresh Updated EPUBs",
++      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" : "Reindex Selected Book",
+       "Settings"};
+   const char* rowDescs[2] = {
+       mode_ == Ao3LibraryMode::REGULAR
+           ? "Scan AO3 folder & find unindexed epubs"
+-          : "Refresh changed metadata without moving books",
++          : "Rebuild metadata for the selected book",
+       "Set AO3 folder & Filter mode"};
+ 
+   const int firstRowY = panelY + 62;
+diff --git a/src/activities/home/Ao3LibrarySettingsActivity.cpp b/src/activities/home/Ao3LibrarySettingsActivity.cpp
+index 0963957..b19d7e4 100644
+--- a/src/activities/home/Ao3LibrarySettingsActivity.cpp
++++ b/src/activities/home/Ao3LibrarySettingsActivity.cpp
+@@ -9,7 +9,6 @@
+ #include <initializer_list>
+ #include "Ao3FolderPickerActivity.h"
+ #include "Ao3CoverAssignmentActivity.h"
+-#include "Ao3RefreshActivity.h"
+ #include "components/UITheme.h"
+ #include "LibraryBuilder.h"
+ #include "fontIds.h"
+@@ -31,8 +30,7 @@ constexpr const char* kRowLabels[] = {
+   "Side Button Layout",
+   "Customize Fandom Covers",
+   "Move EPUBs on Bookmark/Archive",
+-  "Library Cleanup",
+-  "Refresh Updated EPUBs"
++  "Library Cleanup"
+ };
+ }  // namespace
+ 
+@@ -341,9 +339,6 @@ void Ao3LibrarySettingsActivity::activateIndex(int index) {
+   } else if (index == 9) {
+     showingCleanupConfirm = true;
+     requestUpdate(true);
+-  } else if (index == 10) {
+-    auto handler = [this](const ActivityResult&) { requestUpdate(true); };
+-    startActivityForResult(std::make_unique<Ao3RefreshActivity>(renderer, mappedInput), handler);
+   }
+ }
+ 
+diff --git a/src/activities/home/Ao3LibrarySettingsActivity.h b/src/activities/home/Ao3LibrarySettingsActivity.h
+index e597e29..02a3d86 100644
+--- a/src/activities/home/Ao3LibrarySettingsActivity.h
++++ b/src/activities/home/Ao3LibrarySettingsActivity.h
+@@ -30,7 +30,7 @@ class Ao3LibrarySettingsActivity final : public UiListActivity {
+   // member storage (instead of local std::vectors) avoids allocator churn on
+   // every repaint. Labels are constant (see kRowLabels in the .cpp); only the
+   // value strings change between passes.
+-  static constexpr int ROW_COUNT = 11;
++  static constexpr int ROW_COUNT = 10;
+   freeink::ui::ListItem rowItems[ROW_COUNT];
+   std::string rowValues[ROW_COUNT];  // backing storage for rowItems[i].value
+ 
+diff --git a/src/activities/home/Ao3RefreshActivity.cpp b/src/activities/home/Ao3RefreshActivity.cpp
+deleted file mode 100644
+index 8c22375..0000000
+--- a/src/activities/home/Ao3RefreshActivity.cpp
++++ /dev/null
+@@ -1,248 +0,0 @@
+-#include "Ao3RefreshActivity.h"
+-
+-#include <Epub.h>
+-#include <ArduinoJson.h>
+-#include <I18n.h>
+-#include <Logging.h>
+-
+-#include <algorithm>
+-#include <cstdio>
+-
+-#include "../../Ao3CompactIndexRecord.h"
+-#include "../../Ao3Librarian.h"
+-#include "../../Ao3Paths.h"
+-#include "../../Ao3UpdateTracker.h"
+-#include "../../components/UITheme.h"
+-#include "../../fontIds.h"
+-
+-namespace {
+-constexpr const char* kIndexes[] = {Ao3Paths::MAIN_INDEX, Ao3Paths::BOOKMARKS_INDEX,
+-                                     Ao3Paths::REPOSITORY_INDEX};
+-constexpr uint8_t kIndexCount = sizeof(kIndexes) / sizeof(kIndexes[0]);
+-}  // namespace
+-
+-void Ao3RefreshActivity::onEnter() {
+-  Activity::onEnter();
+-  resetUi();
+-  app.on(ACTION_BACK, onActionTrampoline, this);
+-  app.on(ACTION_CONFIRM, onActionTrampoline, this);
+-  app.setScreen(buildScreenTrampoline, this);
+-  inspectedCount = refreshedCount = initializedCount = failureCount = 0;
+-  skippedReadOnlyIndexes = 0;
+-  checkedInBatch = 0;
+-  batchSize = 10;
+-  const String settings = Storage.readFile("/.crosspoint/ao3_settings.json");
+-  if (!settings.isEmpty()) {
+-    JsonDocument doc;
+-    if (!deserializeJson(doc, settings)) {
+-      const int size = doc["batchSize"] | 10;
+-      if (size == 10 || size == 25 || size == 50) batchSize = size;
+-    }
+-  }
+-  currentBook.clear();
+-  Ao3UpdateTracker::loadMarkedHashes(markedHashes);
+-  seenHashes.clear();
+-  state = State::SCANNING;
+-  indexNumber = 0;
+-  recordNumber = 0;
+-  // indexFile is default-constructed on first entry: close() asserts unless open.
+-  if (indexFile) indexFile.close();
+-  openNextIndex();
+-  requestUpdate(true);
+-}
+-
+-bool Ao3RefreshActivity::openNextIndex() {
+-  if (indexFile) indexFile.close();
+-  while (indexNumber < kIndexCount) {
+-    const char* path = kIndexes[indexNumber++];
+-    Ao3Librarian::IndexInfo info;
+-    if (!Ao3Librarian::inspectIndex(path, info) ||
+-        info.health == Ao3Librarian::IndexHealth::CORRUPT) {
+-      failureCount++;
+-      continue;
+-    }
+-    if (info.health == Ao3Librarian::IndexHealth::MISSING) continue;
+-    if (info.health == Ao3Librarian::IndexHealth::OVER_CAPACITY) {
+-      skippedReadOnlyIndexes++;
+-      continue;
+-    }
+-    indexFile = Storage.open(path);
+-    if (!indexFile || !indexFile.seek(INDEX_HEADER_SIZE)) {
+-      failureCount++;
+-      continue;
+-    }
+-    recordCount = info.recordCount;
+-    recordNumber = 0;
+-    return true;
+-  }
+-  state = State::COMPLETE;
+-  requestUpdate(true);
+-  return false;
+-}
+-
+-bool Ao3RefreshActivity::refreshBook(uint32_t cacheHash) {
+-  std::string path;
+-  if (!Ao3Librarian::readPathForHash(cacheHash, path) || !Storage.exists(path.c_str())) return false;
+-  currentBook = path;
+-
+-  Ao3UpdateTracker::Snapshot snapshot;
+-  bool baselineMissing = false;
+-  const bool marked = std::binary_search(markedHashes.begin(), markedHashes.end(), cacheHash);
+-  if (!Ao3UpdateTracker::needsRefresh(path, snapshot, baselineMissing, marked)) {
+-    if (baselineMissing || snapshot.contentSample == 0) {
+-      // Existing index sidecar is the proof that metadata is already present.
+-      // Upgrade v1 baselines (no sampled hash) without parsing the EPUB.
+-      if (Ao3UpdateTracker::captureCached(path)) {
+-        if (baselineMissing) initializedCount++;
+-      } else return false;
+-    }
+-    return true;
+-  }
+-
+-  // Source changed: drop stale rendered content, never progress.bin.
+-  Ao3UpdateTracker::invalidateContentCache(path);
+-  Epub epub(path, "/.crosspoint");
+-  if (!epub.load(true, true, true)) return false;
+-  std::string scrapedWorkId;
+-  if (!Ao3Librarian::scrape(epub, true, nullptr, nullptr, nullptr,
+-                            snapshot.workIdHash, &scrapedWorkId, false)) return false;
+-  // Some older EPUBs have the work ID only in their cached AO3 sidecar.
+-  // Preserve that identity when refreshing metadata without a parsed ID.
+-  if (scrapedWorkId.empty()) scrapedWorkId = epub.getAo3WorkId();
+-  // A successful scrape updates the index and baseline; keep the explicit
+-  // pending mark if baseline storage failed so a later run retries.
+-  if (!Ao3UpdateTracker::capture(path, scrapedWorkId)) return false;
+-  if (marked) Ao3UpdateTracker::clearChanged(path);
+-  refreshedCount++;
+-  return true;
+-}
+-
+-void Ao3RefreshActivity::processNextRecord() {
+-  if (!indexFile || recordNumber >= recordCount) {
+-    openNextIndex();
+-    return;
+-  }
+-  CompactIndexRecord rec;
+-  if (indexFile.read(&rec, sizeof(rec)) != sizeof(rec)) {
+-    failureCount++;
+-    openNextIndex();
+-    return;
+-  }
+-  recordNumber++;
+-  if (rec.flags & AO3_FLAG_TOMBSTONE) return;
+-  // Count a physical EPUB once even if older indexes contain duplicate entries.
+-  const auto where = std::lower_bound(seenHashes.begin(), seenHashes.end(), rec.cacheHash);
+-  if (where != seenHashes.end() && *where == rec.cacheHash) return;
+-  seenHashes.insert(where, rec.cacheHash);
+-  inspectedCount++;
+-  if (!refreshBook(rec.cacheHash)) failureCount++;
+-  ++checkedInBatch;
+-  if (checkedInBatch >= batchSize) {
+-    state = State::BATCH_COMPLETE;
+-    requestUpdate(true);
+-  } else if ((inspectedCount & 0x07) == 0) {
+-    requestUpdate();
+-  }
+-}
+-
+-void Ao3RefreshActivity::buildScreenTrampoline(UiScreen& screen, void* user) {
+-  static_cast<Ao3RefreshActivity*>(user)->buildScreen(screen);
+-}
+-
+-void Ao3RefreshActivity::buildScreen(UiScreen& screen) {
+-  if (!mappedInput.hasTouch() || state == State::SCANNING) return;
+-  if (state == State::BATCH_COMPLETE) {
+-    const freeink::ui::FooterAction actions[] = {{"Cancel", ACTION_BACK},
+-                                                 {"Continue", ACTION_CONFIRM}};
+-    screen.footer(actions, 2);
+-  } else {
+-    const freeink::ui::FooterAction actions[] = {{"Done", ACTION_CONFIRM}};
+-    screen.footer(actions, 1);
+-  }
+-}
+-
+-void Ao3RefreshActivity::onActionTrampoline(const freeink::ui::ActionEvent& event, void* user) {
+-  static_cast<Ao3RefreshActivity*>(user)->onAction(event);
+-}
+-
+-void Ao3RefreshActivity::onAction(const freeink::ui::ActionEvent& event) {
+-  if (event.action == ACTION_BACK) handleBack();
+-  if (event.action == ACTION_CONFIRM) handleConfirm();
+-}
+-
+-bool Ao3RefreshActivity::handleBack() {
+-  if (state == State::SCANNING) return false;
+-  app.clearTapFlash();
+-  finish();
+-  return true;
+-}
+-
+-bool Ao3RefreshActivity::handleConfirm() {
+-  if (state == State::BATCH_COMPLETE) {
+-    app.clearTapFlash();
+-    checkedInBatch = 0;
+-    state = State::SCANNING;
+-    requestUpdate(true);
+-    return true;
+-  }
+-  return handleBack();
+-}
+-
+-void Ao3RefreshActivity::loop() {
+-  if (routeTouch(mappedInput)) return;
+-  if (mappedInput.wasReleased(MappedInputManager::Button::Back) && handleBack()) return;
+-  if (mappedInput.wasReleased(MappedInputManager::Button::Confirm) && handleConfirm()) return;
+-  if (state == State::SCANNING) processNextRecord();
+-}
+-
+-void Ao3RefreshActivity::render(RenderLock&&) {
+-  renderer.clearScreen();
+-  const auto& metrics = UITheme::getInstance().getMetrics();
+-  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, renderer.getScreenWidth(), metrics.headerHeight},
+-                 "Refresh Updated EPUBs");
+-  char line[96];
+-  if (state == State::SCANNING) {
+-    snprintf(line, sizeof(line), "%lu books checked", static_cast<unsigned long>(inspectedCount));
+-    renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 35, line);
+-    snprintf(line, sizeof(line), "%lu refreshed, %lu baselines added",
+-             static_cast<unsigned long>(refreshedCount), static_cast<unsigned long>(initializedCount));
+-    renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2, line);
+-    if (!currentBook.empty()) {
+-      const size_t slash = currentBook.find_last_of('/');
+-      const char* name = slash == std::string::npos ? currentBook.c_str() : currentBook.c_str() + slash + 1;
+-      renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2 + 28,
+-                                renderer.truncatedText(SMALL_FONT_ID, name,
+-                                                       renderer.getScreenWidth() - 40).c_str());
+-    }
+-  } else if (state == State::BATCH_COMPLETE) {
+-    snprintf(line, sizeof(line), "%lu books checked. Check next %u?",
+-             static_cast<unsigned long>(inspectedCount), static_cast<unsigned>(batchSize));
+-    renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 35, line);
+-    snprintf(line, sizeof(line), "%lu refreshed, %lu baselines added; %lu failed",
+-             static_cast<unsigned long>(refreshedCount), static_cast<unsigned long>(initializedCount),
+-             static_cast<unsigned long>(failureCount));
+-    renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2, line);
+-    if (!mappedInput.hasTouch()) {
+-      const auto labels = mappedInput.mapLabels("Cancel", "Continue", "", "");
+-      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+-    }
+-  } else {
+-    renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 45, "Refresh complete");
+-    snprintf(line, sizeof(line), "%lu updated; %lu failed",
+-             static_cast<unsigned long>(refreshedCount), static_cast<unsigned long>(failureCount));
+-    renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2 - 10, line);
+-    snprintf(line, sizeof(line), "%lu unchanged baselines recorded",
+-             static_cast<unsigned long>(initializedCount));
+-    renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2 + 18, line);
+-    if (skippedReadOnlyIndexes) {
+-      renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2 + 46,
+-                                "Over-capacity indexes were left read-only.");
+-    }
+-    if (!mappedInput.hasTouch()) {
+-      const auto labels = mappedInput.mapLabels(tr(STR_BACK), "Done", "", "");
+-      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+-    }
+-  }
+-  renderUi();
+-  renderer.displayBuffer();
+-}
+diff --git a/src/activities/home/Ao3RefreshActivity.h b/src/activities/home/Ao3RefreshActivity.h
+deleted file mode 100644
+index dda016d..0000000
+--- a/src/activities/home/Ao3RefreshActivity.h
++++ /dev/null
+@@ -1,52 +0,0 @@
+-#pragma once
+-
+-#include <HalStorage.h>
+-
+-#include <cstdint>
+-#include <string>
+-#include <vector>
+-
+-#include "../Activity.h"
+-#include "../../components/UiAppHost.h"
+-
+-class Ao3RefreshActivity final : public Activity, private UiAppHost {
+- public:
+-  Ao3RefreshActivity(GfxRenderer& renderer, MappedInputManager& mappedInput)
+-      : Activity("Ao3Refresh", renderer, mappedInput), UiAppHost(renderer) {}
+-
+-  void onEnter() override;
+-  void loop() override;
+-  void render(RenderLock&& lock) override;
+-  bool preventAutoSleep() override { return true; }
+-
+- private:
+-  enum class State : uint8_t { SCANNING, BATCH_COMPLETE, COMPLETE };
+-
+-  State state = State::SCANNING;
+-  HalFile indexFile;
+-  uint8_t indexNumber = 0;
+-  uint16_t recordCount = 0;
+-  uint16_t recordNumber = 0;
+-  uint32_t inspectedCount = 0;
+-  uint8_t batchSize = 10;
+-  uint8_t checkedInBatch = 0;
+-  static constexpr freeink::ui::ActionId ACTION_BACK = 1;
+-  static constexpr freeink::ui::ActionId ACTION_CONFIRM = 2;
+-  static void buildScreenTrampoline(UiScreen& screen, void* user);
+-  void buildScreen(UiScreen& screen);
+-  static void onActionTrampoline(const freeink::ui::ActionEvent& event, void* user);
+-  void onAction(const freeink::ui::ActionEvent& event);
+-  bool handleBack();
+-  bool handleConfirm();
+-  uint32_t refreshedCount = 0;
+-  uint32_t initializedCount = 0;
+-  uint32_t failureCount = 0;
+-  uint32_t skippedReadOnlyIndexes = 0;
+-  std::string currentBook;
+-  std::vector<uint32_t> markedHashes;
+-  std::vector<uint32_t> seenHashes;
+-
+-  bool openNextIndex();
+-  void processNextRecord();
+-  bool refreshBook(uint32_t cacheHash);
+-};
+diff --git a/src/activities/network/AO3SyncActivity.cpp b/src/activities/network/AO3SyncActivity.cpp
+index 3daee78..f80407e 100644
+--- a/src/activities/network/AO3SyncActivity.cpp
++++ b/src/activities/network/AO3SyncActivity.cpp
+@@ -15,7 +15,6 @@
+ #include "Ao3MarkedForLaterStore.h"
+ #include "BookStatus.h"
+ #include "Ao3Librarian.h"
+-#include "Ao3UpdateTracker.h"
+ #include "SilentRestart.h"
+ 
+ #include "activities/network/WifiSelectionActivity.h"
+@@ -440,7 +439,6 @@ void AO3SyncActivity::performDownload() {
+                 MARKED_FOR_LATER_STORE.loadFromFile();
+                 MARKED_FOR_LATER_STORE.removeByPath(bookPath);
+                 MARKED_FOR_LATER_STORE.clearEntries();
+-                Ao3UpdateTracker::markChanged(bookPath);
+                 Ao3Librarian::setRecordStatus(
+                     bookPath, static_cast<uint8_t>(BookStatus::NEW_CHAPTER_AVAILABLE));
+             }
+diff --git a/src/activities/network/Ao3ReceiveActivity.cpp b/src/activities/network/Ao3ReceiveActivity.cpp
+index 8ea395a..298fe24 100644
+--- a/src/activities/network/Ao3ReceiveActivity.cpp
++++ b/src/activities/network/Ao3ReceiveActivity.cpp
+@@ -18,7 +18,6 @@
+ #include "Ao3LibraryMetadata.h"
+ #include "BookStatus.h"
+ #include "Ao3Librarian.h"
+-#include "Ao3UpdateTracker.h"
+ #include "Ao3NewChaptersStore.h"
+ #include "Ao3WipsStore.h"
+ #include "Ao3MarkedForLaterStore.h"
+@@ -228,7 +227,6 @@ void Ao3ReceiveActivity::handleUpdateComplete(const std::string& receivedPath) {
+         }
+     }
+ 
+-    Ao3UpdateTracker::markChanged(targetPath);
+     Ao3Librarian::setRecordStatus(targetPath,
+                                   static_cast<uint8_t>(BookStatus::NEW_CHAPTER_AVAILABLE));
+ 

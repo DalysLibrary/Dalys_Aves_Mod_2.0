@@ -4,6 +4,7 @@
 #include <GfxRenderer.h>
 #include <I18n.h>
 #include <WiFi.h>
+#include <cstddef>
 
 #include "CrossPointState.h"
 #include "MappedInputManager.h"
@@ -16,6 +17,7 @@
 
 #include "Ao3LibraryMetadata.h"
 #include "BookStatus.h"
+#include "Ao3Librarian.h"
 #include "Ao3NewChaptersStore.h"
 #include "Ao3WipsStore.h"
 #include "Ao3MarkedForLaterStore.h"
@@ -192,7 +194,9 @@ void Ao3ReceiveActivity::handleUpdateComplete(const std::string& receivedPath) {
         HalFile f;
         if (Storage.openFileForRead("AO3R", (cachePath + "/ao3_library_info").c_str(), f)) {
             Ao3LibraryMetadata meta;
-            if (f.read((uint8_t*)&meta, sizeof(meta)) == sizeof(meta) && meta.isValid()) {
+            if (f.read((uint8_t*)&meta, sizeof(meta)) >=
+                    static_cast<int>(offsetof(Ao3LibraryMetadata, totalChapters)) &&
+                meta.isValid()) {
                 author = meta.author;
             }
             f.close();
@@ -222,6 +226,9 @@ void Ao3ReceiveActivity::handleUpdateComplete(const std::string& receivedPath) {
             f.close();
         }
     }
+
+    Ao3Librarian::setRecordStatus(targetPath,
+                                  static_cast<uint8_t>(BookStatus::NEW_CHAPTER_AVAILABLE));
 
     // --- Store updates ---
     NEW_CHAPTERS_STORE.loadFromFile();
@@ -492,7 +499,9 @@ void Ao3ReceiveActivity::renderUpdateRunning() const {
         HalFile f;
         if (Storage.openFileForRead("AO3R", (cachePath + "/ao3_library_info").c_str(), f)) {
             Ao3LibraryMetadata meta;
-            if (f.read((uint8_t*)&meta, sizeof(meta)) == sizeof(meta) && meta.isValid()) {
+            if (f.read((uint8_t*)&meta, sizeof(meta)) >=
+                    static_cast<int>(offsetof(Ao3LibraryMetadata, totalChapters)) &&
+                meta.isValid()) {
                 author = meta.author;
             }
             f.close();

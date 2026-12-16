@@ -1,0 +1,6 @@
+DELETE THESE FILES when using web UI upload (git apply patch removes them automatically):
+
+src/Ao3UpdateTracker.cpp
+src/Ao3UpdateTracker.h
+src/activities/home/Ao3RefreshActivity.cpp
+src/activities/home/Ao3RefreshActivity.h

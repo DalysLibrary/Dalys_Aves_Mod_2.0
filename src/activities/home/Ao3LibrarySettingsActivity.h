@@ -15,8 +15,8 @@ class Ao3LibrarySettingsActivity final : public UiListActivity {
   std::vector<std::string> excludedFolders;
   int batchSize = 10;
   bool autoIndexOnOpen = false;
-  bool hideFinished = false;
   bool swapNavButtons = false;
+  bool moveEpubOnTransfer = false;
   FilterMode filterMode = FilterMode::AUTOMATIC;
   OptionPopup optionPopup;
   
@@ -24,6 +24,7 @@ class Ao3LibrarySettingsActivity final : public UiListActivity {
   bool cleaningUpIndex = false;
   bool showingCleanupConfirm = false;
   int cleanupRemovedCount = 0;
+  int cleanupStatusesResolved = 0;
 
   // Row storage reused by every buildScreen() pass. Building the rows into
   // member storage (instead of local std::vectors) avoids allocator churn on

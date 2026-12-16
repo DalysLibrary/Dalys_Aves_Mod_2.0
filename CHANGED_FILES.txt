@@ -1,0 +1,11 @@
+UPLOAD THESE FILES preserving paths when not applying the patch:
+
+AVESO3_CUSTOMIZATION_MANIFEST.md
+scripts/validate_ao3_customization.py
+src/Ao3Librarian.cpp
+src/Ao3Librarian.h
+src/activities/home/Ao3LibraryActivity.cpp
+src/activities/home/Ao3LibrarySettingsActivity.cpp
+src/activities/home/Ao3LibrarySettingsActivity.h
+src/activities/network/AO3SyncActivity.cpp
+src/activities/network/Ao3ReceiveActivity.cpp
