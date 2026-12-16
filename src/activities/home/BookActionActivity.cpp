@@ -9,10 +9,12 @@
 #include <I18n.h>
 #include <FsHelpers.h>
 #include <algorithm>
+#include <cstdio>
 
 #include "components/UITheme.h"
 #include "activities/util/ConfirmationActivity.h"
 #include "Ao3IndexActivity.h"
+#include "FileBrowserActivity.h"
 #include "Ao3Librarian.h"
 #include "../Ao3PageQrActivity.h"
 #include "Ao3NewChaptersStore.h"
@@ -33,12 +35,12 @@ namespace fui = freeink::ui;
 
 BookActionActivity::BookActionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
                                        std::string filePath, std::string fileName,
-                                       BookActionMode mode)
+                                       BookActionMode mode, bool fromAo3Library)
     : UiListActivity("BookAction", renderer, mappedInput, false), // wantsTouchLongPress = false
       filePath(std::move(filePath)),
       fileName(std::move(fileName)),
-      mode(mode) {
-  // Map BODY to 10pt font globally for this screen
+      mode(mode), fromAo3Library(fromAo3Library) {
+  // Keep existing menu font mapping; only the path/modified row uses smallText.
   uiTarget.setFont(fui::GfxRendererTarget::FONT_BODY, UI_10_FONT_ID);
 }
 
@@ -52,6 +54,7 @@ BookActionActivity::BookActionActivity(GfxRenderer& renderer, MappedInputManager
 //   6 = Show AO3 Page QR        (AO3 only)
 //   7 = Open AO3 Series         (AO3 only, if in series)
 //   8 = Bookmark Fic / Remove Bookmark (not already in the Read folder)
+//  11 = Physical EPUB path / Modified (AO3 Library only)
 // ---------------------------------------------------------------------------
 
 int BookActionActivity::logicalRow(int visual) const {
@@ -87,6 +90,8 @@ int BookActionActivity::logicalRow(int visual) const {
   if (hasAo3LibraryInfo && !isAlreadyArchived) { if (visual == idx) return 10; idx++; } // Read folder
   if (hasAo3LibraryInfo && isAlreadyArchived) { if (visual == idx) return 3; idx++; } // Restore to AO3 Library
   if (visual == idx)     return 4;                               // Delete
+  idx++;
+  if (fromAo3Library && isEpub && visual == idx) return 11;  // Browse EPUB folder
   return -1;
 }
 
@@ -100,6 +105,7 @@ int BookActionActivity::listCount() const {
   }
 
   int n = 1;                      // Delete always present
+  if (fromAo3Library && isEpub) n++;  // Physical location and Modified
   if (isEpub || isXtc)      n++;  // Status
   if (hasAo3LibraryInfo)    n++;  // Mark for Later (kept even when bookmarked)
   if (hasAo3LibraryInfo)    n++;  // Show AO3 Page QR
@@ -156,6 +162,24 @@ void BookActionActivity::onEnter() {
   }
   isEpub = FsHelpers::hasEpubExtension(filePath);
   isXtc  = FsHelpers::hasXtcExtension(filePath);
+  fileModified = "Modified: unavailable";
+  if (fromAo3Library && isEpub) {
+    HalFile physical = Storage.open(filePath.c_str());
+    if (physical && !physical.isDirectory()) {
+      // HalFile returns packed FAT date/time, not POSIX epoch seconds.
+      const uint32_t stamp = physical.modificationTime();
+      if (stamp) {
+        const uint16_t date = static_cast<uint16_t>(stamp >> 16);
+        const uint16_t time = static_cast<uint16_t>(stamp);
+        char text[40];
+        snprintf(text, sizeof(text), "Modified: %04u-%02u-%02u %02u:%02u",
+                 1980u + (date >> 9), (date >> 5) & 15u, date & 31u,
+                 time >> 11, (time >> 5) & 63u);
+        fileModified = text;
+      }
+    }
+    if (physical) physical.close();
+  }
   
   if (MARKED_FOR_LATER_STORE.getCount() == 0) {
     MARKED_FOR_LATER_STORE.loadFromFile();
@@ -208,6 +232,7 @@ void BookActionActivity::buildScreen(UiScreen& uiScreen) {
       case 8: rowTitles[i] = isBookmarked ? "Remove Bookmark" : "Bookmark Fic"; break;
       case 9: rowTitles[i] = isInRepositoryIndex ? "Remove from AO3 Repository" : "Move to AO3 Repository"; break;
       case 10: rowTitles[i] = "Move to Read Folder"; break;
+      case 11: rowTitles[i] = filePath + "\n" + fileModified; break;
     }
 
     if (logicalRow(i) == 1) {
@@ -219,7 +244,8 @@ void BookActionActivity::buildScreen(UiScreen& uiScreen) {
     if (!rowValues[i].empty()) rowItems[i].value = rowValues[i].c_str();
   }
 
-    props.labelText = uiScreen.theme().bodyText;
+    props.labelText = uiScreen.theme().smallText;
+  props.labelText.maxLines = 5;  // path and Modified may wrap on narrower screens
   props.valueText = uiScreen.theme().smallText;
   props.items = rowItems;
   props.count = count;
@@ -500,6 +526,30 @@ void BookActionActivity::activateIndex(int index) {
           isInRepositoryIndex ? "The fic returns to the main library. The file stays put."
                         : "The fic leaves the main library. The file stays put."),
           handler);
+      break;
+    }
+
+    case 11: {
+      saveStatusIfModified();
+      // Only the AO3-launched browser returns directly after deleting this file.
+      startActivityForResult(
+          std::make_unique<FileBrowserActivity>(renderer, mappedInput, filePath,
+                                                FileBrowserActivity::Mode::Books, filePath),
+          [this](const ActivityResult& res) {
+            if (const auto* browser = std::get_if<BookActionResult>(&res.data)) {
+              if (browser->deletedInBrowser) {
+                BookActionResult result;
+                result.deleted = true;
+                result.deletedInBrowser = true;
+                result.modified = true;
+                result.newStatus = currentStatus;
+                setResult(ActivityResult(std::move(result)));
+                finish();
+                return;
+              }
+            }
+            requestUpdate(true);
+          });
       break;
     }
 

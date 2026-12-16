@@ -51,10 +51,16 @@ void formatFileExtension(const std::string& filename, char* buffer, const size_t
 }
 
 FileBrowserActivity::FileBrowserActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                         std::string initialPath, const Mode mode)
+                                         std::string initialPath, const Mode mode, std::string returnAfterDeletionOf)
     : UiListActivity("FileBrowser", renderer, mappedInput, /*wantsTouchLongPress=*/true),
       mode(mode),
-      basepath(initialPath.empty() ? "/" : std::move(initialPath)) {}
+      basepath(initialPath.empty() ? "/" : std::move(initialPath)),
+      returnAfterDeletionOf(std::move(returnAfterDeletionOf)) {
+  if (!this->returnAfterDeletionOf.empty()) {
+    const size_t slash = this->returnAfterDeletionOf.find_last_of('/');
+    ao3StartFolder = slash == 0 ? "/" : this->returnAfterDeletionOf.substr(0, slash);
+  }
+}
 
 void FileBrowserActivity::loadFiles() {
   files.clear();
@@ -374,6 +380,9 @@ void FileBrowserActivity::showEntryActions() {
           nav.selected = listCount() - 1;
         }
         nav.follow(listCount());
+        lock.unlock();
+        returnAfterTargetDeletion(fullPath);
+        return;
       }
     } else if (actionRes->archived || actionRes->indexingCompleted) {
       RenderLock lock(*this);
@@ -386,6 +395,16 @@ void FileBrowserActivity::showEntryActions() {
     requestUpdate(true);
   };
   startActivityForResult(std::make_unique<BookActionActivity>(renderer, mappedInput, fullPath, entry), handler);
+}
+
+void FileBrowserActivity::returnAfterTargetDeletion(const std::string& deletedPath) {
+  if (returnAfterDeletionOf.empty() || returnAfterDeletionOf != deletedPath) return;
+  BookActionResult result;
+  result.deleted = true;
+  result.deletedInBrowser = true;
+  result.modified = true;
+  setResult(ActivityResult(std::move(result)));
+  finish();
 }
 
 void FileBrowserActivity::deleteSelected() {
@@ -422,6 +441,7 @@ void FileBrowserActivity::deleteSelected() {
       }
       nav.follow(listCount());
     }
+    returnAfterTargetDeletion(fullPath);
     requestUpdate(true);
   };
 
@@ -513,7 +533,11 @@ bool FileBrowserActivity::handleButtons() {
 
   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
     if (mappedInput.getHeldTime() < GO_HOME_MS) {
-      if (basepath != "/") {
+      if (!ao3StartFolder.empty() && basepath == ao3StartFolder) {
+        // Only library-launched Browse Files has a return boundary; normal
+        // Browse Files still navigates all the way to its root/home.
+        finish();
+      } else if (basepath != "/") {
         const std::string oldPath = basepath;
         {
           // buildScreen() runs on the render task and reads basepath plus `files`

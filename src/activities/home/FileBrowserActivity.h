@@ -24,6 +24,9 @@ class FileBrowserActivity final : public UiListActivity {
 
   Mode mode = Mode::Books;
   bool skipNextBackRelease = false;
+  std::string returnAfterDeletionOf;  // empty for ordinary Browse Files
+  std::string ao3StartFolder;
+  void returnAfterTargetDeletion(const std::string& deletedPath);
 
   // Files state
   std::string basepath = "/";
@@ -87,7 +90,7 @@ class FileBrowserActivity final : public UiListActivity {
 
  public:
   explicit FileBrowserActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string initialPath = "/",
-                               Mode mode = Mode::Books);
+                               Mode mode = Mode::Books, std::string returnAfterDeletionOf = {});
   void onEnter() override;
   void onExit() override;
 };

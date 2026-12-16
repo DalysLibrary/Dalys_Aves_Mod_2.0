@@ -1,0 +1,46 @@
+Static checks run against exact supplied archive.
+
+python3 scripts/validate_ao3_customization.py:
+PASS: PSRAM capacity is 2000
+PASS: non-PSRAM upstream capacity is retained
+PASS: three independent indexes exist
+PASS: over-capacity is distinct from corruption
+PASS: writer does not delete an over-capacity index
+PASS: Main indexing loads both secondary indexes
+PASS: Work-ID duplicates are classified without deleting files
+PASS: unsupported EPUBs move to Skipped AO3
+PASS: damaged EPUB repair and download-again handling remain
+PASS: reading filter has Unread Reading Finished
+PASS: Additional Tags uses streaming TSV search
+PASS: TSV is not rewritten or reduced to compact tags
+PASS: Bookmark and Archive transfers are index-only by default
+PASS: Finished remains a status-only end-of-book action
+PASS: Archive and Move to Read are separate end-of-book actions
+PASS: only Go Home invokes home navigation
+PASS: exact centered kudos reminder is preserved
+PASS: EPUB refresh tools and trackers have been removed
+PASS: manual reindex in secondary libraries uses native indexing
+PASS: Repository is available from Home
+PASS: secondary settings action is disabled
+PASS: auto folder indexing is Main-only
+PASS: secondary management uses selected-book indexing
+PASS: upstream swapNavButtons preference remains
+PASS: filter left-edge/back handling remains
+All AO3 customization contract checks passed.
+
+python3 scripts/validate_indexing_folder.py:
+PASS: full OPF subject tags streamed
+PASS: per-batch TSV commit + single reindex
+PASS: bounded TSV streaming
+PASS: consistent TSV hash column
+PASS: folder creation without deletion
+PASS: book path/mtime at end of menu
+PASS: physical FAT mtime decoded
+PASS: AO3-only book menu
+PASS: browse file highlighted
+PASS: existing tombstoning remains
+PASS: browser return is opt-in
+PASS: AO3 avoids second deletion
+
+NOT RUN: PlatformIO build (PIO not installed; freeink-sdk submodule empty).
+NOT RUN: hardware tests and timing tests.

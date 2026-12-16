@@ -1,0 +1,779 @@
+--- a/lib/Epub/Epub.h
++++ b/lib/Epub/Epub.h
+@@ -108,5 +108,5 @@
+   std::string getAo3UpdateDate() const;
+   bool isAo3Completed() const;
+   void saveAo3Info(const std::string& workId, const std::string& date, bool completed) const;
+-  std::string sniffPublisher() const;
++  std::string sniffPublisher(Print* subjectSink = nullptr) const;
+ };
+--- a/lib/Epub/Epub.cpp
++++ b/lib/Epub/Epub.cpp
+@@ -1439,12 +1439,15 @@
+     START,
+     IN_PACKAGE,
+     IN_METADATA,
+-    IN_DC_PUBLISHER
++    IN_DC_PUBLISHER,
++    IN_DC_SUBJECT
+   };
+ 
+   size_t remainingSize;
+   XML_Parser parser = nullptr;
+   ParserState state = START;
++  Print* subjectSink;
++  bool subjectSeen = false;
+ 
+   static void startElement(void* userData, const XML_Char* name, const XML_Char** atts) {
+     auto* self = static_cast<PublisherParser*>(userData);
+@@ -1457,6 +1460,13 @@
+       self->state = IN_METADATA;
+       return;
+     }
++    if (self->state == IN_METADATA &&
++        (strcmp(name, "dc:subject") == 0 || strcmp(name, "subject") == 0)) {
++      if (self->subjectSink && self->subjectSeen) self->subjectSink->print(" | ");
++      self->subjectSeen = true;
++      self->state = IN_DC_SUBJECT;
++      return;
++    }
+     if (self->state == IN_METADATA && strcmp(name, "dc:publisher") == 0) {
+       self->state = IN_DC_PUBLISHER;
+       return;
+@@ -1467,12 +1477,22 @@
+     auto* self = static_cast<PublisherParser*>(userData);
+     if (self->state == IN_DC_PUBLISHER) {
+       self->publisher.append(s, len);
++    } else if (self->state == IN_DC_SUBJECT && self->subjectSink) {
++      // Preserve all UTF-8 text and entities decoded by Expat; TSV control
++      // characters become spaces so they cannot split a row or column.
++      for (int i = 0; i < len; ++i) {
++        const uint8_t b = static_cast<uint8_t>(s[i]);
++        self->subjectSink->write(b == '\t' || b == '\r' || b == '\n' ? ' ' : b);
++      }
+     }
+   }
+ 
+   static void endElement(void* userData, const XML_Char* name) {
+     auto* self = static_cast<PublisherParser*>(userData);
+-    if (self->state == IN_DC_PUBLISHER && strcmp(name, "dc:publisher") == 0) {
++    if (self->state == IN_DC_SUBJECT &&
++        (strcmp(name, "dc:subject") == 0 || strcmp(name, "subject") == 0)) {
++      self->state = IN_METADATA;
++    } else if (self->state == IN_DC_PUBLISHER && strcmp(name, "dc:publisher") == 0) {
+       self->state = IN_METADATA;
+     } else if (self->state == IN_METADATA && (strcmp(name, "metadata") == 0 || strcmp(name, "opf:metadata") == 0)) {
+       self->state = IN_PACKAGE;
+@@ -1484,7 +1504,7 @@
+  public:
+   std::string publisher;
+ 
+-  explicit PublisherParser(const size_t xmlSize) : remainingSize(xmlSize) {}
++  explicit PublisherParser(const size_t xmlSize, Print* sink) : remainingSize(xmlSize), subjectSink(sink) {}
+   ~PublisherParser() override {
+     if (parser) {
+       XML_StopParser(parser, XML_FALSE);
+@@ -1526,7 +1546,7 @@
+ };
+ } // namespace
+ 
+-std::string Epub::sniffPublisher() const {
++std::string Epub::sniffPublisher(Print* subjectSink) const {
+   std::string opfPath;
+   if (!findContentOpfFile(&opfPath)) {
+     return "";
+@@ -1537,7 +1557,7 @@
+     return "";
+   }
+ 
+-  PublisherParser parser(opfSize);
++  PublisherParser parser(opfSize, subjectSink);
+   if (!parser.setup()) {
+     return "";
+   }
+--- a/src/Ao3TagTextSearch.h
++++ b/src/Ao3TagTextSearch.h
+@@ -4,11 +4,21 @@
+ #include <string>
+ #include <vector>
+ 
++class HalFile;
++
+ namespace Ao3TagTextSearch {
+ 
+ constexpr char PATH[] = "/.crosspoint/ao3_tag_text.tsv";
+ 
+-// Streams the PC-generated TSV without rewriting or shortening tag text.
++// Write a book's full OPF subjects during an existing publisher sniff pass;
++// on success, stage its row for one batch-end merge of the original TSV.
++// Failed operations leave the previous TSV untouched; pending rows are
++// retried on the next indexing run.
++bool beginBook(uint32_t hash, HalFile& out);
++bool finishBook(HalFile& out, bool indexed);
++bool commitPending();
++
++// Streams the PC-generated TSV, plus committed on-device additions.
+ void collectMatches(const std::string& query, std::vector<uint32_t>& hashes);
+ 
+ }  // namespace Ao3TagTextSearch
+--- a/src/Ao3TagTextSearch.cpp
++++ b/src/Ao3TagTextSearch.cpp
+@@ -4,6 +4,8 @@
+ #include <HalStorage.h>
+ 
+ #include <algorithm>
++#include <cstdio>
++#include <functional>
+ #include <cctype>
+ 
+ namespace {
+@@ -23,6 +25,199 @@
+ }  // namespace
+ 
+ namespace Ao3TagTextSearch {
++namespace {
++constexpr char BOOK[] = "/.crosspoint/ao3_tag_book.tmp";
++constexpr char PENDING[] = "/.crosspoint/ao3_tag_pending.tsv";
++constexpr char STAGING[] = "/.crosspoint/ao3_tag_text.tmp";
++
++// Copy existing and pending TSV bytes without keeping tag strings in RAM.
++bool copy(HalFile& from, HalFile& to, uint64_t bytes = UINT64_MAX) {
++  const bool unlimited = bytes == UINT64_MAX;
++  uint8_t buffer[512];
++  while (from.available() && bytes) {
++    const size_t requested = bytes < sizeof(buffer) ? static_cast<size_t>(bytes) : sizeof(buffer);
++    const int count = from.read(buffer, requested);
++    if (count <= 0 || to.write(buffer, count) != static_cast<size_t>(count)) return false;
++    if (!unlimited) bytes -= static_cast<uint64_t>(count);
++    yield();
++  }
++  return unlimited ? !from.available() : bytes == 0;
++}
++
++uint32_t parseHash(const uint8_t* text) {
++  uint32_t hash = 0;
++  for (int i = 0; i < 8; ++i) {
++    const int digit = hexDigit(static_cast<char>(text[i]));
++    if (digit < 0) return UINT32_MAX;
++    hash = (hash << 4) | static_cast<uint32_t>(digit);
++  }
++  return hash;
++}
++
++struct PendingRow {
++  uint32_t hash;
++  uint64_t start;
++  uint64_t length;
++};
++
++// Only complete pending rows are trusted after power loss. Newer rows of the
++// same book supersede older ones; partial tail cannot be appended to later.
++bool inspectPending(HalFile& pending, std::vector<PendingRow>& rows) {
++  uint8_t buffer[512];
++  uint8_t prefix[10] = {};
++  uint64_t offset = 0;
++  uint64_t start = 0;
++  uint8_t prefixCount = 0;
++  while (pending.available()) {
++    const int count = pending.read(buffer, sizeof(buffer));
++    if (count <= 0) return false;
++    for (int i = 0; i < count; ++i) {
++      const uint8_t c = buffer[i];
++      if (prefixCount < sizeof(prefix)) prefix[prefixCount++] = c;
++      ++offset;
++      if (c != '\n') continue;
++      if (prefixCount >= 10 && prefix[8] == '\t' && prefix[9] == '\t') {
++        const uint32_t hash = parseHash(prefix);
++        if (hash != UINT32_MAX) {
++          auto it = std::find_if(rows.begin(), rows.end(),
++                                 [hash](const PendingRow& r) { return r.hash == hash; });
++          if (it == rows.end()) rows.push_back({hash, start, offset - start});
++          else { it->start = start; it->length = offset - start; }
++        }
++      }
++      start = offset;
++      prefixCount = 0;
++    }
++    yield();
++  }
++  if (start != offset) {
++    // Truncate incomplete trailing data before new rows can be appended.
++    // This does not remove any committed full row or touch the primary TSV.
++    pending.close();
++    HalFile fix = Storage.open(PENDING, O_RDWR);
++    const bool ok = fix && fix.truncate(start);
++    if (fix) fix.close();
++    if (!ok) return false;
++    pending = Storage.open(PENDING);
++    return static_cast<bool>(pending);
++  }
++  return true;
++}
++}  // namespace
++
++bool beginBook(uint32_t hash, HalFile& out) {
++  out = Storage.open(BOOK, O_WRONLY | O_CREAT | O_TRUNC);
++  if (!out) return false;
++  char prefix[12];
++  const int count = snprintf(prefix, sizeof(prefix), "%08lx\t\t", static_cast<unsigned long>(hash));
++  if (count == 10 && out.write(prefix, count) == static_cast<size_t>(count)) return true;
++  out.close();
++  Storage.remove(BOOK);
++  return false;
++}
++
++bool finishBook(HalFile& out, bool indexed) {
++  if (!out) return false;
++  const bool ended = out.write("\n", 1) == 1;
++  out.close();
++  if (!indexed || !ended) { Storage.remove(BOOK); return false; }
++  HalFile in;
++  if (!Storage.openFileForRead("AO3T", BOOK, in)) return false;
++  // A partial tail from interrupted writes must not corrupt the next row.
++  // Normal complete rows need no scan or rewrite between books.
++  if (Storage.exists(PENDING)) {
++    HalFile tail;
++    if (Storage.openFileForRead("AO3T", PENDING, tail)) {
++      const uint64_t size = tail.fileSize64();
++      uint8_t last = 0;
++      const bool intact = size == 0 || (tail.seek64(size - 1) && tail.read(&last, 1) == 1 && last == '\n');
++      tail.close();
++      if (!intact) return false; // recovery happens at the next batch commit
++    }
++  }
++  HalFile pending = Storage.open(PENDING, O_RDWR | O_CREAT | O_AT_END);
++  const uint64_t oldSize = pending ? pending.fileSize64() : 0;
++  bool saved = pending && copy(in, pending);
++  if (pending && !saved) pending.truncate(oldSize);
++  if (pending) pending.close();
++  in.close();
++  if (saved) Storage.remove(BOOK);
++  return saved;
++}
++
++bool commitPending() {
++  HalFile pending;
++  if (!Storage.openFileForRead("AO3T", PENDING, pending)) return !Storage.exists(PENDING);
++  std::vector<PendingRow> rows;
++  const bool valid = inspectPending(pending, rows);
++  if (!valid) { if (pending) pending.close(); return false; }
++  if (rows.empty()) { pending.close(); return false; }
++  std::vector<uint32_t> updated;
++  updated.reserve(rows.size());
++  for (const auto& row : rows) updated.push_back(row.hash);
++  std::sort(updated.begin(), updated.end());
++
++  HalFile output = Storage.open(STAGING, O_WRONLY | O_CREAT | O_TRUNC);
++  if (!output) { pending.close(); return false; }
++  bool ok = true;
++  bool endedOnNewline = true;
++  if (Storage.exists(PATH)) {
++    HalFile original;
++    if (!Storage.openFileForRead("AO3T", PATH, original)) { output.close(); pending.close(); return false; }
++    // Filter obsolete records using an 8-char prefix and a buffered writer,
++    // never materializing an original TSV row even when its tag text is huge.
++    uint8_t input[512], scratch[512], prefix[9];
++    size_t used = 0;
++    size_t prefixLen = 0;
++    bool drop = false;
++    bool deciding = true;
++    auto emit = [&](uint8_t c) {
++      scratch[used++] = c;
++      if (used == sizeof(scratch)) {
++        if (output.write(scratch, used) != used) ok = false;
++        used = 0;
++      }
++    };
++    while (ok && original.available()) {
++      const int count = original.read(input, sizeof(input));
++      if (count <= 0) { ok = false; break; }
++      for (int i = 0; i < count && ok; ++i) {
++        const uint8_t c = input[i];
++        endedOnNewline = c == '\n';
++        if (deciding) {
++          prefix[prefixLen++] = c;
++          if (prefixLen == sizeof(prefix)) {
++            const uint32_t hash = c == '\t' ? parseHash(prefix) : UINT32_MAX;
++            drop = hash != UINT32_MAX && std::binary_search(updated.begin(), updated.end(), hash);
++            if (!drop) for (size_t n = 0; n < prefixLen; ++n) emit(prefix[n]);
++            deciding = false;
++          } else if (c == '\n') {
++            for (size_t n = 0; n < prefixLen; ++n) emit(prefix[n]);
++          }
++        } else if (!drop) {
++          emit(c);
++        }
++        if (c == '\n') { deciding = true; prefixLen = 0; drop = false; }
++      }
++      yield();
++    }
++    if (ok && deciding && prefixLen) for (size_t n = 0; n < prefixLen; ++n) emit(prefix[n]);
++    if (ok && used && output.write(scratch, used) != used) ok = false;
++    original.close();
++  }
++  // Separate old non-newline-terminated TSV from new rows.
++  if (ok && !endedOnNewline) ok = output.write("\n", 1) == 1;
++  // Append ONLY the most recent fully written row per hash.
++  for (const auto& row : rows) {
++    if (!ok || !pending.seek64(row.start)) { ok = false; break; }
++    ok = copy(pending, output, row.length);
++  }
++  output.close();
++  pending.close();
++  if (!ok || !Storage.replaceFile(STAGING, PATH)) { Storage.remove(STAGING); return false; }
++  Storage.remove(PENDING);
++  return true;
++}
+ 
+ void collectMatches(const std::string& query, std::vector<uint32_t>& hashes) {
+   if (query.empty() || !Storage.exists(PATH)) return;
+--- a/src/activities/home/Ao3IndexActivity.h
++++ b/src/activities/home/Ao3IndexActivity.h
+@@ -70,6 +70,7 @@
+   std::vector<std::string> failedBooks;
+   std::vector<std::string> damagedBooks;
+   bool repairThenComplete = false;
++  bool tagStageReady_ = false;
+   bool downloadExcluded = false;
+   std::vector<uint32_t> failedHashes;  // exclusion only, uncapped
+   uint32_t gateBlockKb_ = 0;           // largest block (KB) when the gate tripped
+--- a/src/activities/home/Ao3IndexActivity.cpp
++++ b/src/activities/home/Ao3IndexActivity.cpp
+@@ -1,4 +1,5 @@
+ #include "Ao3IndexActivity.h"
++#include "../../Ao3TagTextSearch.h"
+ #include "SilentRestart.h"
+ #include <FontCacheManager.h>
+ #include <HalStorage.h>
+@@ -210,6 +211,11 @@
+   Activity::onEnter();
+   LOG_INF("AO3I", "enter     maxAlloc=%u free=%u", (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getFreeHeap());
+ 
++  // Complete any pending batch after a reset/power loss before starting new work.
++  if (!Ao3TagTextSearch::commitPending()) {
++    LOG_DBG("AO3I", "No tag updates committed (none pending, or storage unavailable)");
++  }
++
+   // Initialize FreeInkUI
+   resetUi();
+   app.on(ACTION_BACK, onActionTrampoline, this);
+@@ -377,6 +383,12 @@
+ void Ao3IndexActivity::loadSettings() {
+   ao3Folder = "";
+   excludedFolders.clear();
++  if (libraryMode_ == Ao3LibraryMode::REGULAR) {
++    for (const char* root : {"/Skipped AO3", "/01 To Redownload", "/02 Repaired"}) {
++      Storage.mkdir(root, true);  // create only, never remove existing files
++      excludedFolders.emplace_back(root);
++    }
++  }
+ 
+   if (libraryMode_ == Ao3LibraryMode::BOOKMARKS) {
+     ao3Folder = Ao3Paths::BOOKMARKS_FOLDER;
+@@ -466,7 +478,8 @@
+     return true;
+   }
+   for (const auto& excl : excludedFolders) {
+-    if (path == excl) return true;
++    if (path == excl || (path.size() > excl.size() &&
++        path.compare(0, excl.size(), excl) == 0 && path[excl.size()] == '/')) return true;
+   }
+   return false;
+ }
+@@ -557,7 +570,11 @@
+     RenderLock lock;
+     GfxRenderer::FrameBufferLoan loan(renderer);
+     Epub epub(targetPath, "/.crosspoint");
+-    pub = epub.sniffPublisher();
++    HalFile tagBook;
++    const uint32_t hash = static_cast<uint32_t>(std::hash<std::string>{}(targetPath));
++    tagStageReady_ = Ao3TagTextSearch::beginBook(hash, tagBook);
++    pub = epub.sniffPublisher(tagStageReady_ ? &tagBook : nullptr);
++    if (tagStageReady_) tagBook.close();
+   }
+ 
+   // Transform to lowercase for case-insensitive comparison
+@@ -612,6 +629,13 @@
+     }
+   }
+   LOG_INF("AO3I", "single post minFree=%u ok=%d", (unsigned)ESP.getMinFreeHeap(), success);
++  if (success && !skippedByWorkId && tagStageReady_) {
++    HalFile staged = Storage.open("/.crosspoint/ao3_tag_book.tmp", O_RDWR | O_AT_END);
++    if (staged) Ao3TagTextSearch::finishBook(staged, true);
++    Ao3TagTextSearch::commitPending();
++  } else {
++    Storage.remove("/.crosspoint/ao3_tag_book.tmp");
++  }
+   if (success && skippedByWorkId) {
+     state = State::ERROR;
+     errorMessage = "Same AO3 work is already in Bookmarks or Repository. Candidate recorded.";
+@@ -892,10 +916,16 @@
+       RenderLock lock;
+       GfxRenderer::FrameBufferLoan loan(renderer);
+       Epub candidate(filePath, "/.crosspoint");
+-      publisher = candidate.sniffPublisher();
++      HalFile tagBook;
++      tagStageReady_ = Ao3TagTextSearch::beginBook(
++          static_cast<uint32_t>(std::hash<std::string>{}(filePath)), tagBook);
++      publisher = candidate.sniffPublisher(tagStageReady_ ? &tagBook : nullptr);
++      if (tagStageReady_) tagBook.close();
+     }
+     if (!publisher.empty() && !isAo3Publisher(publisher) &&
+         !moveToSkippedAo3(filePath, ao3Folder).empty()) {
++      Storage.remove("/.crosspoint/ao3_tag_book.tmp");
++      tagStageReady_ = false;
+       movedSkipCount++;
+       currentBookIndex++;
+       requestUpdate(true);
+@@ -905,6 +935,7 @@
+   LOG_INF("AO3I", "pre  #%u maxAlloc=%u free=%u", (unsigned)currentBookIndex,
+           (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getFreeHeap());
+ 
++  if (libraryMode_ != Ao3LibraryMode::REGULAR) tagStageReady_ = false;
+   bool indexedOk = false;
+   bool skippedByWorkId = false;
+   bool loadedOk = false;
+@@ -915,7 +946,19 @@
+     Epub epub(filePath, "/.crosspoint");
+     loadedOk = epub.load(true, true, true);
+     if (loadedOk) {
+-      looksLikeAo3 = isAo3Publisher(epub.sniffPublisher()) || !epub.getAo3WorkId().empty() ||
++      // Main has captured subjects during its existing publisher sniff above.
++      // Secondary libraries need the same capture for their explicit reindex.
++      std::string publisher;
++      if (libraryMode_ != Ao3LibraryMode::REGULAR) {
++        HalFile tagBook;
++        tagStageReady_ = Ao3TagTextSearch::beginBook(
++            static_cast<uint32_t>(std::hash<std::string>{}(filePath)), tagBook);
++        publisher = epub.sniffPublisher(tagStageReady_ ? &tagBook : nullptr);
++        if (tagStageReady_) tagBook.close();
++      } else {
++        publisher = epub.sniffPublisher();
++      }
++      looksLikeAo3 = isAo3Publisher(publisher) || !epub.getAo3WorkId().empty() ||
+                      Ao3Librarian::sniffNativeAo3Preface(epub);
+       currentBookTitle = epub.getTitle();
+       indexedOk = Ao3Librarian::scrape(
+@@ -927,6 +970,13 @@
+ 
+   LOG_INF("AO3I", "post #%u maxAlloc=%u minFree=%u ok=%d", (unsigned)currentBookIndex,
+           (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getMinFreeHeap(), indexedOk);
++
++  if (indexedOk && !skippedByWorkId && tagStageReady_) {
++    HalFile staged = Storage.open("/.crosspoint/ao3_tag_book.tmp", O_RDWR | O_AT_END);
++    if (staged) Ao3TagTextSearch::finishBook(staged, true);
++  } else {
++    Storage.remove("/.crosspoint/ao3_tag_book.tmp");
++  }
+ 
+   if (!indexedOk && loadedOk && !looksLikeAo3 && libraryMode_ == Ao3LibraryMode::REGULAR &&
+       !moveToSkippedAo3(filePath, ao3Folder).empty()) {
+@@ -948,6 +998,7 @@
+ }
+ 
+ void Ao3IndexActivity::finishIndexing(bool lastBatch) {
++  Ao3TagTextSearch::commitPending();
+   repairThenComplete = lastBatch;
+   if (libraryMode_ == Ao3LibraryMode::REGULAR && !damagedBooks.empty()) {
+     state = State::DIR_REPAIR;
+@@ -959,6 +1010,7 @@
+ 
+ void Ao3IndexActivity::tickDirRepair() {
+   if (damagedBooks.empty()) {
++    Ao3TagTextSearch::commitPending();
+     state = repairThenComplete ? State::DIR_COMPLETE : State::DIR_BATCH_COMPLETE;
+     requestUpdate(true);
+     return;
+--- a/src/activities/home/BookActionActivity.h
++++ b/src/activities/home/BookActionActivity.h
+@@ -23,13 +23,15 @@
+   bool isAlreadyArchived       = false;
+   bool isBookmarked            = false;
+   bool isInRepositoryIndex           = false;
++  bool fromAo3Library = false;
++  std::string fileModified;
+   BookActionMode mode;
+   OptionPopup optionPopup;
+ 
+   // Row storage reused by every buildScreen() pass. Building the rows into
+   // member storage (instead of local std::vectors) avoids allocator churn on
+   // every repaint. FULL mode shows at most 8 rows; 10 leaves headroom.
+-  static constexpr int MAX_ROWS = 12;
++  static constexpr int MAX_ROWS = 13;
+   freeink::ui::ListItem rowItems[MAX_ROWS];
+   std::string rowTitles[MAX_ROWS];  // backing storage for rowItems[i].label
+   std::string rowValues[MAX_ROWS];  // backing storage for rowItems[i].value
+@@ -37,7 +39,7 @@
+   public:
+   BookActionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                      std::string filePath, std::string fileName,
+-                     BookActionMode mode = BookActionMode::FULL);
++                     BookActionMode mode = BookActionMode::FULL, bool fromAo3Library = false);
+ 
+   void onEnter() override;
+   void render(RenderLock&&) override;
+--- a/src/activities/home/BookActionActivity.cpp
++++ b/src/activities/home/BookActionActivity.cpp
+@@ -9,10 +9,12 @@
+ #include <I18n.h>
+ #include <FsHelpers.h>
+ #include <algorithm>
++#include <cstdio>
+ 
+ #include "components/UITheme.h"
+ #include "activities/util/ConfirmationActivity.h"
+ #include "Ao3IndexActivity.h"
++#include "FileBrowserActivity.h"
+ #include "Ao3Librarian.h"
+ #include "../Ao3PageQrActivity.h"
+ #include "Ao3NewChaptersStore.h"
+@@ -33,12 +35,12 @@
+ 
+ BookActionActivity::BookActionActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+                                        std::string filePath, std::string fileName,
+-                                       BookActionMode mode)
++                                       BookActionMode mode, bool fromAo3Library)
+     : UiListActivity("BookAction", renderer, mappedInput, false), // wantsTouchLongPress = false
+       filePath(std::move(filePath)),
+       fileName(std::move(fileName)),
+-      mode(mode) {
+-  // Map BODY to 10pt font globally for this screen
++      mode(mode), fromAo3Library(fromAo3Library) {
++  // Keep existing menu font mapping; only the path/modified row uses smallText.
+   uiTarget.setFont(fui::GfxRendererTarget::FONT_BODY, UI_10_FONT_ID);
+ }
+ 
+@@ -52,6 +54,7 @@
+ //   6 = Show AO3 Page QR        (AO3 only)
+ //   7 = Open AO3 Series         (AO3 only, if in series)
+ //   8 = Bookmark Fic / Remove Bookmark (not already in the Read folder)
++//  11 = Physical EPUB path / Modified (AO3 Library only)
+ // ---------------------------------------------------------------------------
+ 
+ int BookActionActivity::logicalRow(int visual) const {
+@@ -87,6 +90,8 @@
+   if (hasAo3LibraryInfo && !isAlreadyArchived) { if (visual == idx) return 10; idx++; } // Read folder
+   if (hasAo3LibraryInfo && isAlreadyArchived) { if (visual == idx) return 3; idx++; } // Restore to AO3 Library
+   if (visual == idx)     return 4;                               // Delete
++  idx++;
++  if (fromAo3Library && isEpub && visual == idx) return 11;  // Browse EPUB folder
+   return -1;
+ }
+ 
+@@ -100,6 +105,7 @@
+   }
+ 
+   int n = 1;                      // Delete always present
++  if (fromAo3Library && isEpub) n++;  // Physical location and Modified
+   if (isEpub || isXtc)      n++;  // Status
+   if (hasAo3LibraryInfo)    n++;  // Mark for Later (kept even when bookmarked)
+   if (hasAo3LibraryInfo)    n++;  // Show AO3 Page QR
+@@ -156,6 +162,24 @@
+   }
+   isEpub = FsHelpers::hasEpubExtension(filePath);
+   isXtc  = FsHelpers::hasXtcExtension(filePath);
++  fileModified = "Modified: unavailable";
++  if (fromAo3Library && isEpub) {
++    HalFile physical = Storage.open(filePath.c_str());
++    if (physical && !physical.isDirectory()) {
++      // HalFile returns packed FAT date/time, not POSIX epoch seconds.
++      const uint32_t stamp = physical.modificationTime();
++      if (stamp) {
++        const uint16_t date = static_cast<uint16_t>(stamp >> 16);
++        const uint16_t time = static_cast<uint16_t>(stamp);
++        char text[40];
++        snprintf(text, sizeof(text), "Modified: %04u-%02u-%02u %02u:%02u",
++                 1980u + (date >> 9), (date >> 5) & 15u, date & 31u,
++                 time >> 11, (time >> 5) & 63u);
++        fileModified = text;
++      }
++    }
++    if (physical) physical.close();
++  }
+   
+   if (MARKED_FOR_LATER_STORE.getCount() == 0) {
+     MARKED_FOR_LATER_STORE.loadFromFile();
+@@ -208,6 +232,7 @@
+       case 8: rowTitles[i] = isBookmarked ? "Remove Bookmark" : "Bookmark Fic"; break;
+       case 9: rowTitles[i] = isInRepositoryIndex ? "Remove from AO3 Repository" : "Move to AO3 Repository"; break;
+       case 10: rowTitles[i] = "Move to Read Folder"; break;
++      case 11: rowTitles[i] = filePath + "\n" + fileModified; break;
+     }
+ 
+     if (logicalRow(i) == 1) {
+@@ -219,7 +244,8 @@
+     if (!rowValues[i].empty()) rowItems[i].value = rowValues[i].c_str();
+   }
+ 
+-    props.labelText = uiScreen.theme().bodyText;
++    props.labelText = uiScreen.theme().smallText;
++  props.labelText.maxLines = 5;  // path and Modified may wrap on narrower screens
+   props.valueText = uiScreen.theme().smallText;
+   props.items = rowItems;
+   props.count = count;
+@@ -503,6 +529,30 @@
+       break;
+     }
+ 
++    case 11: {
++      saveStatusIfModified();
++      // Only the AO3-launched browser returns directly after deleting this file.
++      startActivityForResult(
++          std::make_unique<FileBrowserActivity>(renderer, mappedInput, filePath,
++                                                FileBrowserActivity::Mode::Books, filePath),
++          [this](const ActivityResult& res) {
++            if (const auto* browser = std::get_if<BookActionResult>(&res.data)) {
++              if (browser->deletedInBrowser) {
++                BookActionResult result;
++                result.deleted = true;
++                result.deletedInBrowser = true;
++                result.modified = true;
++                result.newStatus = currentStatus;
++                setResult(ActivityResult(std::move(result)));
++                finish();
++                return;
++              }
++            }
++            requestUpdate(true);
++          });
++      break;
++    }
++
+     case 10: {
+       auto handler = [this](const ActivityResult& res) {
+         if (res.isCancelled) { requestUpdate(true); return; }
+--- a/src/activities/home/FileBrowserActivity.h
++++ b/src/activities/home/FileBrowserActivity.h
+@@ -24,6 +24,9 @@
+ 
+   Mode mode = Mode::Books;
+   bool skipNextBackRelease = false;
++  std::string returnAfterDeletionOf;  // empty for ordinary Browse Files
++  std::string ao3StartFolder;
++  void returnAfterTargetDeletion(const std::string& deletedPath);
+ 
+   // Files state
+   std::string basepath = "/";
+@@ -87,7 +90,7 @@
+ 
+  public:
+   explicit FileBrowserActivity(GfxRenderer& renderer, MappedInputManager& mappedInput, std::string initialPath = "/",
+-                               Mode mode = Mode::Books);
++                               Mode mode = Mode::Books, std::string returnAfterDeletionOf = {});
+   void onEnter() override;
+   void onExit() override;
+ };
+--- a/src/activities/home/FileBrowserActivity.cpp
++++ b/src/activities/home/FileBrowserActivity.cpp
+@@ -51,10 +51,16 @@
+ }
+ 
+ FileBrowserActivity::FileBrowserActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
+-                                         std::string initialPath, const Mode mode)
++                                         std::string initialPath, const Mode mode, std::string returnAfterDeletionOf)
+     : UiListActivity("FileBrowser", renderer, mappedInput, /*wantsTouchLongPress=*/true),
+       mode(mode),
+-      basepath(initialPath.empty() ? "/" : std::move(initialPath)) {}
++      basepath(initialPath.empty() ? "/" : std::move(initialPath)),
++      returnAfterDeletionOf(std::move(returnAfterDeletionOf)) {
++  if (!this->returnAfterDeletionOf.empty()) {
++    const size_t slash = this->returnAfterDeletionOf.find_last_of('/');
++    ao3StartFolder = slash == 0 ? "/" : this->returnAfterDeletionOf.substr(0, slash);
++  }
++}
+ 
+ void FileBrowserActivity::loadFiles() {
+   files.clear();
+@@ -374,6 +380,9 @@
+           nav.selected = listCount() - 1;
+         }
+         nav.follow(listCount());
++        lock.unlock();
++        returnAfterTargetDeletion(fullPath);
++        return;
+       }
+     } else if (actionRes->archived || actionRes->indexingCompleted) {
+       RenderLock lock(*this);
+@@ -386,6 +395,16 @@
+     requestUpdate(true);
+   };
+   startActivityForResult(std::make_unique<BookActionActivity>(renderer, mappedInput, fullPath, entry), handler);
++}
++
++void FileBrowserActivity::returnAfterTargetDeletion(const std::string& deletedPath) {
++  if (returnAfterDeletionOf.empty() || returnAfterDeletionOf != deletedPath) return;
++  BookActionResult result;
++  result.deleted = true;
++  result.deletedInBrowser = true;
++  result.modified = true;
++  setResult(ActivityResult(std::move(result)));
++  finish();
+ }
+ 
+ void FileBrowserActivity::deleteSelected() {
+@@ -422,6 +441,7 @@
+       }
+       nav.follow(listCount());
+     }
++    returnAfterTargetDeletion(fullPath);
+     requestUpdate(true);
+   };
+ 
+@@ -513,7 +533,11 @@
+ 
+   if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+     if (mappedInput.getHeldTime() < GO_HOME_MS) {
+-      if (basepath != "/") {
++      if (!ao3StartFolder.empty() && basepath == ao3StartFolder) {
++        // Only library-launched Browse Files has a return boundary; normal
++        // Browse Files still navigates all the way to its root/home.
++        finish();
++      } else if (basepath != "/") {
+         const std::string oldPath = basepath;
+         {
+           // buildScreen() runs on the render task and reads basepath plus `files`
+--- a/src/activities/home/Ao3LibraryActivity.cpp
++++ b/src/activities/home/Ao3LibraryActivity.cpp
+@@ -464,7 +464,7 @@
+           if (const auto* actionRes = std::get_if<BookActionResult>(&res.data)) {
+             if (actionRes->modified) {
+               if (actionRes->deleted || actionRes->archived) {
+-                if (actionRes->deleted) {
++                if (actionRes->deleted && !actionRes->deletedInBrowser) {
+                   Ao3Librarian::tombstoneRecord(epubPath);
+                   if (Storage.remove(epubPath.c_str())) {
+                     Epub(epubPath, "/.crosspoint").clearCache();
+@@ -483,6 +483,13 @@
+                   selectorIndex = 0;
+                 }
+                 cachedPage = -1;
++                if (actionRes->deletedInBrowser && mode_ != Ao3LibraryMode::REGULAR) {
++                  // Only after an AO3-launched physical deletion: return to Main.
++                  // Ordinary Browse Files, and inspecting without deleting,
++                  // retain their original navigation behavior.
++                  activityManager.goToAo3Library(0, Ao3LibraryMode::REGULAR);
++                  return;
++                }
+               } else if (actionRes->indexingCompleted) {
+                 rebuildViewEntries();
+               } else {
+@@ -496,7 +503,8 @@
+         g_silentReturnHint = {SILENT_TARGET_AO3_LIBRARY, static_cast<uint8_t>(mode_),
+                               static_cast<int16_t>(selectorIndex)};
+         startActivityForResult(
+-            std::make_unique<BookActionActivity>(renderer, mappedInput, epubPath, epubTitle),
++            std::make_unique<BookActionActivity>(renderer, mappedInput, epubPath, epubTitle,
++                                                 BookActionMode::FULL, true),
+             handler);
+       } else if (!epubPath.empty()) {
+         APP_STATE.ao3LibraryReturnIndex = static_cast<int>(selectorIndex);
+--- a/src/activities/ActivityResult.h
++++ b/src/activities/ActivityResult.h
+@@ -86,6 +86,7 @@
+ 
+ struct BookActionResult {
+   bool deleted = false;
++  bool deletedInBrowser = false;  // physical EPUB already removed by Browse Files
+   bool modified = false;
+   bool indexingCompleted = false;
+   bool removedFromList   = false;

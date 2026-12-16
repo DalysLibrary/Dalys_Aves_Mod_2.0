@@ -70,6 +70,7 @@ class Ao3IndexActivity final : public Activity, private UiAppHost {
   std::vector<std::string> failedBooks;
   std::vector<std::string> damagedBooks;
   bool repairThenComplete = false;
+  bool tagStageReady_ = false;
   bool downloadExcluded = false;
   std::vector<uint32_t> failedHashes;  // exclusion only, uncapped
   uint32_t gateBlockKb_ = 0;           // largest block (KB) when the gate tripped

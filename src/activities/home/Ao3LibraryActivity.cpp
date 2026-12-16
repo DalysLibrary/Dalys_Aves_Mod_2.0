@@ -464,7 +464,7 @@ void Ao3LibraryActivity::loop() {
           if (const auto* actionRes = std::get_if<BookActionResult>(&res.data)) {
             if (actionRes->modified) {
               if (actionRes->deleted || actionRes->archived) {
-                if (actionRes->deleted) {
+                if (actionRes->deleted && !actionRes->deletedInBrowser) {
                   Ao3Librarian::tombstoneRecord(epubPath);
                   if (Storage.remove(epubPath.c_str())) {
                     Epub(epubPath, "/.crosspoint").clearCache();
@@ -483,6 +483,13 @@ void Ao3LibraryActivity::loop() {
                   selectorIndex = 0;
                 }
                 cachedPage = -1;
+                if (actionRes->deletedInBrowser && mode_ != Ao3LibraryMode::REGULAR) {
+                  // Only after an AO3-launched physical deletion: return to Main.
+                  // Ordinary Browse Files, and inspecting without deleting,
+                  // retain their original navigation behavior.
+                  activityManager.goToAo3Library(0, Ao3LibraryMode::REGULAR);
+                  return;
+                }
               } else if (actionRes->indexingCompleted) {
                 rebuildViewEntries();
               } else {
@@ -496,7 +503,8 @@ void Ao3LibraryActivity::loop() {
         g_silentReturnHint = {SILENT_TARGET_AO3_LIBRARY, static_cast<uint8_t>(mode_),
                               static_cast<int16_t>(selectorIndex)};
         startActivityForResult(
-            std::make_unique<BookActionActivity>(renderer, mappedInput, epubPath, epubTitle),
+            std::make_unique<BookActionActivity>(renderer, mappedInput, epubPath, epubTitle,
+                                                 BookActionMode::FULL, true),
             handler);
       } else if (!epubPath.empty()) {
         APP_STATE.ao3LibraryReturnIndex = static_cast<int>(selectorIndex);
