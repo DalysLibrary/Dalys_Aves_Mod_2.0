@@ -34,142 +34,63 @@ receive = text("src/activities/network/Ao3ReceiveActivity.cpp")
 sync = text("src/activities/network/AO3SyncActivity.cpp")
 book_action = text("src/activities/home/BookActionActivity.cpp")
 
+require("PSRAM capacity is 2000",
+        "MAX_LIBRARY_BOOKS = 2000" in compact)
 
-require(
-    "PSRAM capacity is 2000",
-    "MAX_LIBRARY_BOOKS = 2000" in compact
-)
+require("non-PSRAM upstream capacity is retained",
+        "MAX_LIBRARY_BOOKS = 1000" in compact)
 
-require(
-    "non-PSRAM upstream capacity is retained",
-    "MAX_LIBRARY_BOOKS = 1000" in compact
-)
+require("three independent indexes exist", all(token in paths for token in (
+    "MAIN_INDEX", "BOOKMARKS_INDEX", "REPOSITORY_INDEX")))
 
-require(
-    "three independent indexes exist",
-    all(token in paths for token in (
-        "MAIN_INDEX",
-        "BOOKMARKS_INDEX",
-        "REPOSITORY_INDEX"
-    ))
-)
+require("over-capacity is distinct from corruption",
+        "IndexHealth::OVER_CAPACITY" in librarian and
+        "Refusing to replace invalid index" in librarian)
 
-require(
-    "over-capacity is distinct from corruption",
-    "IndexHealth::OVER_CAPACITY" in librarian and
-    "Refusing to replace invalid index" in librarian
-)
+require("writer does not delete an over-capacity index",
+        "Storage.remove(indexPath)" not in librarian)
 
-require(
-    "writer does not delete an over-capacity index",
-    "Storage.remove(indexPath)" not in librarian
-)
+require("Main indexing loads both secondary indexes", all(token in indexer for token in (
+    "Ao3Paths::BOOKMARKS_INDEX",
+    "Ao3Paths::REPOSITORY_INDEX",
+    "collectWorkIdHashes")))
 
-require(
-    "Main indexing loads both secondary indexes",
-    all(token in indexer for token in (
-        "Ao3Paths::BOOKMARKS_INDEX",
-        "Ao3Paths::REPOSITORY_INDEX",
-        "collectWorkIdHashes"
-    ))
-)
+require("Work-ID duplicates are classified without deleting files",
+        all(token in librarian for token in (
+            "same-path-replacement",
+            "updated-version",
+            "second-physical-copy",
+            "recordDuplicateCandidate")))
 
-require(
-    "Work-ID duplicates are classified without deleting files",
-    all(token in librarian for token in (
-        "same-path-replacement",
-        "updated-version",
-        "second-physical-copy",
-        "recordDuplicateCandidate"
-    ))
-)
+# Preserve the current approved destination for unsupported EPUBs.
+require("unsupported EPUBs move to AO3 Library Skipped",
+        'archiveRoot = "/AO3 Library Skipped"' in indexer and
+        "moveToSkippedAo3(" in indexer and
+        "Storage.rename(src.c_str(), dst.c_str())" in indexer)
 
-# Current approved destination is /AO3 Library Skipped.
-# Preserve the existing unsupported-EPUB handling mechanism.
-require(
-    "unsupported EPUBs move to AO3 Library Skipped",
-    'archiveRoot = "/AO3 Library Skipped"' in indexer and
-    "moveToSkippedAo3(" in indexer and
-    "Storage.rename(src.c_str(), dst.c_str())" in indexer
-)
+require("damaged EPUB repair and download-again handling remain",
+        all(token in indexer for token in (
+            "patchZipHeaders",
+            "salvageDamaged",
+            "moveToDownloadAgain",
+            "DIR_REPAIR")))
 
-require(
-    "damaged EPUB repair and download-again handling remain",
-    all(token in indexer for token in (
-        "patchZipHeaders",
-        "salvageDamaged",
-        "moveToDownloadAgain",
-        "DIR_REPAIR"
-    ))
-)
+require("reading filter has Unread Reading Finished",
+        all(token in filter_cpp for token in (
+            '"Unread"', '"Reading"', '"Finished"')) and
+        all(token in librarian for token in (
+            "WAITING_FOR_CHAPTER",
+            "NEW_CHAPTER_AVAILABLE")))
 
-require(
-    "reading filter has Unread Reading Finished",
-    all(token in filter_cpp for token in (
-        '"Unread"',
-        '"Reading"',
-        '"Finished"'
-    )) and
-    all(token in librarian for token in (
-        "WAITING_FOR_CHAPTER",
-        "NEW_CHAPTER_AVAILABLE"
-    ))
-)
+require("Additional Tags uses streaming TSV search",
+        "Ao3TagTextSearch::collectMatches" in filter_cpp and
+        "while (file.available())" in tag_search)
 
-require(
-    "Additional Tags uses streaming TSV search",
-    "Ao3TagTextSearch::collectMatches" in filter_cpp and
-    "while (file.available())" in tag_search
-)
+require("TSV is not rewritten or reduced to compact tags",
+        "openFileForWrite" not in tag_search)
 
-require(
-    "TSV is not rewritten or reduced to compact tags",
-    "openFileForWrite" not in tag_search
-)
+require("Bookmark and Archive transfers are index-only by default",
+        "moveEpubOnTransfer" in archive and
+        "transferRecord" in archive)
 
-require(
-    "Bookmark and Archive transfers are index-only by default",
-    "moveEpubOnTransfer" in archive and
-    "transferRecord" in archive
-)
-
-require(
-    "Finished remains a status-only end-of-book action",
-    "ROW_FINISHED" in end and
-    "setRecordStatus" in end
-)
-
-require(
-    "Archive and Move to Read are separate end-of-book actions",
-    "ROW_ARCHIVE" in end and
-    "ROW_MOVE_READ" in end and
-    "moveToRepository" in end and
-    "archiveFic" in end
-)
-
-require(
-    "only Go Home invokes home navigation",
-    "activityManager.goHome" not in end
-)
-
-require(
-    "exact centered kudos reminder is preserved",
-    "Remember to leave kudos and a comment on the AO3 story page. :)" in end and
-    "bannerStyle.align = fui::TextAlign::Center" in end
-)
-
-require(
-    "EPUB refresh tools and trackers have been removed",
-    "Ao3RefreshActivity" not in library and
-    "Ao3RefreshActivity" not in settings and
-    "Refresh Updated EPUBs" not in settings and
-    "Ao3UpdateTracker" not in librarian and
-    "Ao3UpdateTracker" not in receive and
-    "Ao3UpdateTracker" not in sync
-)
-
-# Individual reindexing belongs in the long-press menu.
-# It must not be duplicated in secondary-library management.
-require(
-    "individual book reindex remains in the long-press menu",
-    '"Reindex
+require("Finished remains a status-only end-of-book 
