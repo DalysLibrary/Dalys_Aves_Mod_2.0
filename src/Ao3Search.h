@@ -55,15 +55,40 @@ inline size_t foldInto(char* out, size_t cap, const char* src) {
 struct SearchFilter {
   std::string needle;  // folded query; empty = no search
   uint8_t fields = SEARCH_ALL;
+  std::vector<std::string> excludedTags;  // only used by Tags search
 
   static SearchFilter from(const char* query, uint8_t scope) {
     SearchFilter s;
-    s.needle = library::fold(query);
     s.fields = kSearchFields[scope % 5];
+    if (s.fields == SEARCH_TAGS) {
+      // Keep the existing continuous positive phrase. Only a standalone
+      // leading '-' on a term is an exclusion; internal hyphens are literal.
+      std::string positive;
+      const char* p = query;
+      while (*p) {
+        while (*p && std::isspace(static_cast<unsigned char>(*p))) ++p;
+        if (!*p) break;
+        const char* start = p;
+        while (*p && !std::isspace(static_cast<unsigned char>(*p))) ++p;
+        const std::string term(start, p - start);
+        if (term.size() > 1 && term[0] == '-' &&
+            (std::isalnum(static_cast<unsigned char>(term[1])) ||
+             static_cast<unsigned char>(term[1]) >= 0x80)) {
+          const std::string excluded = library::fold(term.c_str() + 1);
+          if (!excluded.empty()) s.excludedTags.push_back(excluded);
+        } else {
+          if (!positive.empty()) positive.push_back(' ');
+          positive += term;
+        }
+      }
+      s.needle = library::fold(positive.c_str());
+    } else {
+      s.needle = library::fold(query);
+    }
     return s;
   }
 
-  bool active() const { return !needle.empty(); }
+  bool active() const { return !needle.empty() || !excludedTags.empty(); }
 
   bool matches(const CompactIndexRecord& r) const {
     if (fields == SEARCH_TAGS) return false;

@@ -282,4 +282,101 @@ void collectMatches(const std::string& query, std::vector<uint32_t>& hashes) {
   hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
 }
 
+void collectMatchesWithExclusions(const std::string& positive,
+                                  const std::vector<std::string>& excluded,
+                                  std::vector<uint32_t>& positiveHashes,
+                                  std::vector<uint32_t>& excludedHashes) {
+  if (!Storage.exists(PATH) || excluded.empty()) return;
+  std::string needle;
+  needle.reserve(positive.size());
+  for (char c : positive) needle.push_back(foldByte(c));
+  std::vector<std::string> negatives = excluded;
+  for (auto& term : negatives) {
+    for (char& c : term) c = foldByte(c);
+  }
+  // Prefix tables prevent overlapping matches from being missed, without
+  // additional SD reads or fixed query/term limits.
+  auto prefixTable = [](const std::string& term) {
+    std::vector<size_t> prefix(term.size(), 0);
+    for (size_t i = 1, j = 0; i < term.size(); ++i) {
+      while (j && term[i] != term[j]) j = prefix[j - 1];
+      if (term[i] == term[j]) ++j;
+      prefix[i] = j;
+    }
+    return prefix;
+  };
+  const auto positivePrefix = prefixTable(needle);
+  std::vector<std::vector<size_t>> negativePrefixes;
+  negativePrefixes.reserve(negatives.size());
+  for (const auto& term : negatives) negativePrefixes.push_back(prefixTable(term));
+  std::vector<size_t> negativePositions(negatives.size(), 0);
+  HalFile file;
+  if (!Storage.openFileForRead("AO3T", PATH, file)) return;
+  uint32_t hash = 0;
+  int hexCount = 0, tabCount = 0;
+  size_t matched = 0;
+  bool invalidHash = false, lineMatched = needle.empty(), lineExcluded = false;
+  auto finishLine = [&]() {
+    if (!invalidHash && hexCount == 8) {
+      if (lineMatched && !needle.empty()) positiveHashes.push_back(hash);
+      if (lineExcluded) excludedHashes.push_back(hash);
+    }
+    hash = 0;
+    hexCount = tabCount = 0;
+    matched = 0;
+    std::fill(negativePositions.begin(), negativePositions.end(), 0);
+    invalidHash = lineExcluded = false;
+    lineMatched = needle.empty();
+  };
+  uint8_t buffer[512];
+  while (file.available()) {
+    const int n = file.read(buffer, sizeof(buffer));
+    if (n <= 0) break;
+    for (int pos = 0; pos < n; ++pos) {
+      const char value = static_cast<char>(buffer[pos]);
+      if (value == '\r') continue;
+      if (value == '\n') { finishLine(); continue; }
+      if (hexCount < 8) {
+        const int digit = hexDigit(value);
+        if (digit < 0) invalidHash = true;
+        else hash = (hash << 4) | static_cast<uint32_t>(digit);
+        ++hexCount;
+        continue;
+      }
+      if (value == '\t') {
+        ++tabCount;
+        matched = 0;
+        std::fill(negativePositions.begin(), negativePositions.end(), 0);
+        continue;
+      }
+      if (tabCount < 2 || invalidHash) continue;
+      const char folded = foldByte(value);
+      // Use the same sequential matching rule as collectMatches() for
+      // the positive phrase; preserve its established semantics.
+      if (!lineMatched && !needle.empty()) {
+        while (matched && folded != needle[matched]) matched = positivePrefix[matched - 1];
+        if (folded == needle[matched] && ++matched == needle.size()) lineMatched = true;
+      }
+      if (lineExcluded) continue;
+      for (size_t i = 0; i < negatives.size(); ++i) {
+        const auto& term = negatives[i];
+        if (term.empty()) continue;
+        size_t& at = negativePositions[i];
+        while (at && folded != term[at]) at = negativePrefixes[i][at - 1];
+        if (folded == term[at] && ++at == term.size()) { lineExcluded = true; break; }
+      }
+    }
+    yield();
+  }
+  // Preserve the original reader's support for a final row without newline.
+  if (hexCount == 8) finishLine();
+  file.close();
+  auto deduplicate = [](std::vector<uint32_t>& hashes) {
+    std::sort(hashes.begin(), hashes.end());
+    hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
+  };
+  deduplicate(positiveHashes);
+  deduplicate(excludedHashes);
+}
+
 }  // namespace Ao3TagTextSearch

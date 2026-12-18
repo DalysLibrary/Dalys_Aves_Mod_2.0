@@ -44,7 +44,8 @@ class Ao3LibraryActivity final : public Activity {
 
   enum class ScreenState {
     LIBRARY,
-    MANAGE_PANEL
+    MANAGE_PANEL,
+    RECOVERY_CONFIRM
   };
 
   std::vector<ViewEntry, PsramAllocator<ViewEntry>> viewEntries;
@@ -70,6 +71,7 @@ class Ao3LibraryActivity final : public Activity {
   // Library settings / filter mode config
   FilterMode filterMode = FilterMode::AUTOMATIC;
   std::string ao3Folder;
+  int recoveryConfirmChoice = 0;  // 0 = Cancel, 1 = Proceed
   int managePanelRowIndex = 0;  // Main: Index/Settings; secondary: Recover/Reindex Selected
 
   // Restored tracking variables
@@ -89,6 +91,8 @@ class Ao3LibraryActivity final : public Activity {
 
   void loadFilterMode();
   void rebuildViewEntries();
+  void launchRecovery();
+  void renderRecoveryConfirmation();
 
   // Rendering subsets
   void renderLibrary(RenderLock& lock);

@@ -244,6 +244,12 @@ class Ao3FilterPanel {
   uint32_t searchTsvTime_ = 0;
   std::vector<uint32_t> tagAllHashes_;
   std::vector<uint32_t> tagOnlyHashes_;
+  struct ExcludedTagQuery {
+    std::vector<uint32_t> positiveHashes;
+    std::vector<uint32_t> excludedHashes;
+    bool requiresPositive = false;
+  };
+  std::vector<ExcludedTagQuery> excludedTagQueries_;
   int overlayRowIndex_ = kRowFandom;
   BarFocus barFocus_ = BarFocus::None;
   bool clearButtonFocused_ = false;

@@ -509,6 +509,40 @@ void Ao3LibraryActivity::loop() {
     }
   }
 
+  // Confirm before starting physical secondary-folder recovery.
+  else if (screenState == ScreenState::RECOVERY_CONFIRM) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      screenState = ScreenState::LIBRARY;
+      requestUpdate(true);
+      return;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Left) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+      recoveryConfirmChoice = 1 - recoveryConfirmChoice;
+      requestUpdate(true);
+      return;
+    }
+    bool choose = mappedInput.wasReleased(MappedInputManager::Button::Confirm);
+    int tx = 0, ty = 0;
+    if (mappedInput.wasScreenTapped(tx, ty)) {
+      const auto& metrics = UITheme::getInstance().getMetrics();
+      const int y = renderer.getScreenHeight() - metrics.buttonHintsHeight - 74;
+      if (ty >= y && ty < y + 50 && tx >= 16 &&
+          tx < renderer.getScreenWidth() - 16) {
+        recoveryConfirmChoice = tx >= renderer.getScreenWidth() / 2 ? 1 : 0;
+        choose = true;
+      }
+    }
+    if (choose) {
+      if (recoveryConfirmChoice == 1) launchRecovery();
+      else {
+        screenState = ScreenState::LIBRARY;
+        requestUpdate(true);
+      }
+    }
+    return;
+  }
+
   // --- STATE: MANAGE_PANEL ---
   else if (screenState == ScreenState::MANAGE_PANEL) {
     if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
@@ -568,22 +602,9 @@ void Ao3LibraryActivity::loop() {
 
     if (executeManagePanel) {
       if (managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR) {
-        screenState = ScreenState::LIBRARY;
-        Ao3TagMergeStore::unload();
-        MARKED_FOR_LATER_STORE.clearEntries();
-        filterPanel.freeMemory();
-        viewEntries.clear();
-        viewEntries.shrink_to_fit();
-        cachedPage = -1;
-        indexState = IndexState::UNKNOWN;
-        auto handler = [this](const ActivityResult&) {
-          Ao3TagMergeStore::load();
-          MARKED_FOR_LATER_STORE.loadFromFile();
-          rebuildViewEntries();
-          requestUpdate(true);
-        };
-        startActivityForResult(std::make_unique<Ao3IndexActivity>(
-            renderer, mappedInput, Ao3IndexMode::DIRECTORY, "", false, false, mode_), handler);
+        recoveryConfirmChoice = 0;
+        screenState = ScreenState::RECOVERY_CONFIRM;
+        requestUpdate(true);
       } else if (managePanelRowIndex == 0) {
         // Main library: Index New Books
         bool hasFolder = (mode_ == Ao3LibraryMode::BOOKMARKS);
@@ -670,11 +691,90 @@ void Ao3LibraryActivity::loop() {
   }
 }
 
+// Launch the existing recovery activity only after the user's confirmation.
+void Ao3LibraryActivity::launchRecovery() {
+  screenState = ScreenState::LIBRARY;
+  Ao3TagMergeStore::unload();
+  MARKED_FOR_LATER_STORE.clearEntries();
+  filterPanel.freeMemory();
+  viewEntries.clear();
+  viewEntries.shrink_to_fit();
+  cachedPage = -1;
+  indexState = IndexState::UNKNOWN;
+  auto handler = [this](const ActivityResult&) {
+    Ao3TagMergeStore::load();
+    MARKED_FOR_LATER_STORE.loadFromFile();
+    rebuildViewEntries();
+    requestUpdate(true);
+  };
+  startActivityForResult(std::make_unique<Ao3IndexActivity>(
+      renderer, mappedInput, Ao3IndexMode::DIRECTORY, "", false, false, mode_), handler);
+}
+
+void Ao3LibraryActivity::renderRecoveryConfirmation() {
+  const int width = renderer.getScreenWidth();
+  const int height = renderer.getScreenHeight();
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  const bool bookmarks = mode_ == Ao3LibraryMode::BOOKMARKS;
+  const char* title = bookmarks ? "Recover Missing Bookmarks" : "Recover Missing Repository";
+  const char* paragraphs[] = {
+      bookmarks ? "Books bookmarked while \"Move EPUBs on Bookmark/Archive\" was OFF may still be in Main AO3 and cannot be recovered automatically."
+                : "Books moved to Repository while \"Move EPUBs on Bookmark/Archive\" was OFF may still be in Main AO3 and cannot be recovered automatically.",
+      bookmarks ? "To recover them, reindex the books in Main AO3, then bookmark them again."
+                : "To recover them, reindex the books in Main AO3, then move them to Repository again.",
+      "Previously saved reading progress and status may not be recoverable.",
+      "Existing valid entries will be preserved."
+  };
+  renderer.clearScreen();
+  GUI.drawHeader(renderer, Rect{0, metrics.topPadding, width, metrics.headerHeight}, title);
+  const int margin = 16;
+  const int boxTop = metrics.topPadding + metrics.headerHeight + 10;
+  const int buttonY = height - metrics.buttonHintsHeight - 74;
+  const int boxBottom = buttonY - 10;
+  const int textWidth = width - 2 * margin - 20;
+  renderer.fillRectDither(margin, boxTop, width - 2 * margin,
+                          boxBottom - boxTop, LightGray);
+  renderer.drawRoundedRect(margin, boxTop, width - 2 * margin,
+                           boxBottom - boxTop, 1, 6, true);
+
+  // Wrap to actual display width; no persistent text buffers or new UI assets.
+  const int lineHeight = renderer.getLineHeight(SMALL_FONT_ID);
+  int y = boxTop + 8;
+  for (const char* paragraph : paragraphs) {
+    const auto lines = renderer.wrappedText(SMALL_FONT_ID, paragraph, textWidth, 256);
+    for (const auto& line : lines) {
+      renderer.drawText(SMALL_FONT_ID, margin + 10, y, line.c_str());
+      y += lineHeight;
+    }
+    y += 5;
+  }
+
+  const int half = width / 2;
+  for (int i = 0; i < 2; ++i) {
+    const int x = i == 0 ? margin : half + 4;
+    const int w = i == 0 ? half - margin - 4 : width - margin - x;
+    renderer.fillRoundedRect(x, buttonY, w, 50, 6,
+                             recoveryConfirmChoice == i ? LightGray : White);
+    renderer.drawRoundedRect(x, buttonY, w, 50, 1, 6, true);
+    renderer.drawText(UI_10_FONT_ID, x + 12, buttonY + 15,
+                      i == 0 ? "Cancel" : "Proceed");
+  }
+  if (!mappedInput.hasTouch()) {
+    const auto labels = mappedInput.mapLabels("Back", "Select", "", "");
+    GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+  }
+  renderer.displayBuffer();
+}
+
 // ---------------------------------------------------------------------------
 //  render
 // ---------------------------------------------------------------------------
 
 void Ao3LibraryActivity::render(RenderLock&& lock) {
+  if (screenState == ScreenState::RECOVERY_CONFIRM) {
+    renderRecoveryConfirmation();
+    return;
+  }
   if (filterPanel.isFullScreen()) {
     filterPanel.renderPicker();
     return;

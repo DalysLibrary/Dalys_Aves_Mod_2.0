@@ -195,6 +195,7 @@ void Ao3FilterPanel::resetFilter() {
   searchCacheKey_.clear();
   tagAllHashes_.clear();
   tagOnlyHashes_.clear();
+  excludedTagQueries_.clear();
   saveState();
 }
 
@@ -209,6 +210,8 @@ void Ao3FilterPanel::freeMemory() {
   tagAllHashes_.shrink_to_fit();
   tagOnlyHashes_.clear();
   tagOnlyHashes_.shrink_to_fit();
+  excludedTagQueries_.clear();
+  excludedTagQueries_.shrink_to_fit();
   pickerItems_.clear();
   pickerItems_.shrink_to_fit();
   pendingSavedSearches_.clear();
@@ -386,6 +389,11 @@ FilterHashes Ao3FilterPanel::prepareForRebuild() {
     queryKey.push_back(static_cast<char>(filter.fields));
     queryKey += filter.needle;
     queryKey.push_back('\0');
+    for (const auto& excluded : filter.excludedTags) {
+      queryKey.push_back('-');
+      queryKey += excluded;
+      queryKey.push_back('\0');
+    }
   }
   uint64_t tsvSize = 0;
   uint32_t tsvTime = 0;
@@ -400,6 +408,7 @@ FilterHashes Ao3FilterPanel::prepareForRebuild() {
   if (searchCacheKey_ != queryKey || searchTsvSize_ != tsvSize || searchTsvTime_ != tsvTime) {
     tagAllHashes_.clear();
     tagOnlyHashes_.clear();
+    excludedTagQueries_.clear();
     searchCacheKey_ = queryKey;
     searchTsvSize_ = tsvSize;
     searchTsvTime_ = tsvTime;
@@ -408,7 +417,16 @@ FilterHashes Ao3FilterPanel::prepareForRebuild() {
       if (filter.fields == SEARCH_ALL) {
         Ao3TagTextSearch::collectMatches(filter.needle, tagAllHashes_);
       } else if (filter.fields == SEARCH_TAGS) {
-        Ao3TagTextSearch::collectMatches(filter.needle, tagOnlyHashes_);
+        if (!filter.excludedTags.empty()) {
+          ExcludedTagQuery matches;
+          matches.requiresPositive = !filter.needle.empty();
+          Ao3TagTextSearch::collectMatchesWithExclusions(
+              filter.needle, filter.excludedTags,
+              matches.positiveHashes, matches.excludedHashes);
+          excludedTagQueries_.push_back(std::move(matches));
+        } else {
+          Ao3TagTextSearch::collectMatches(filter.needle, tagOnlyHashes_);
+        }
       }
     }
   }
@@ -486,6 +504,7 @@ bool Ao3FilterPanel::matchesSearch(const CompactIndexRecord& rec,
   bool hasTags = false, matchedTags = false;
   const bool allTagMatch = std::binary_search(tagAllHashes_.begin(), tagAllHashes_.end(), rec.cacheHash);
   const bool tagOnlyMatch = std::binary_search(tagOnlyHashes_.begin(), tagOnlyHashes_.end(), rec.cacheHash);
+  size_t excludedQueryIndex = 0;
   for (const auto& filter : filters) {
     if (!filter.active()) continue;
     switch (filter.fields) {
@@ -507,7 +526,15 @@ bool Ao3FilterPanel::matchesSearch(const CompactIndexRecord& rec,
         break;
       case SEARCH_TAGS:
         hasTags = true;
-        if (tagOnlyMatch) matchedTags = true;
+        if (filter.excludedTags.empty()) {
+          if (tagOnlyMatch) matchedTags = true;
+        } else if (excludedQueryIndex < excludedTagQueries_.size()) {
+          const auto& q = excludedTagQueries_[excludedQueryIndex++];
+          if ((!q.requiresPositive || std::binary_search(q.positiveHashes.begin(), q.positiveHashes.end(), rec.cacheHash)) &&
+              !std::binary_search(q.excludedHashes.begin(), q.excludedHashes.end(), rec.cacheHash)) {
+            matchedTags = true;
+          }
+        }
         break;
     }
   }

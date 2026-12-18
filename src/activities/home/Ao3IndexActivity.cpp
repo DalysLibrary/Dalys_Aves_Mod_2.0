@@ -1208,7 +1208,8 @@ void Ao3IndexActivity::render(RenderLock&& lock) {
 
   std::string titleStr = (mode == Ao3IndexMode::SINGLE)
                              ? "Index Book"
-                             : ((libraryMode_ == Ao3LibraryMode::BOOKMARKS) ? "Reindex Bookmarks" : "Index AO3 Library");
+                             : ((libraryMode_ == Ao3LibraryMode::BOOKMARKS) ? "Reindex Bookmarks" :
+                                (libraryMode_ == Ao3LibraryMode::REPOSITORY) ? "Recover Missing Repository" : "Index AO3 Library");
   GUI.drawHeader(renderer, Rect{0, metrics.topPadding, pageWidth, metrics.headerHeight}, titleStr.c_str());
 
   if (state == State::HEAP_CHECK) {
@@ -1262,16 +1263,21 @@ void Ao3IndexActivity::render(RenderLock&& lock) {
     int centeredContentTop = usableAreaTop + ((usableAreaBottom - usableAreaTop) - 162) / 2;
 
     renderer.drawCenteredText(UI_12_FONT_ID, centeredContentTop,
-                              (libraryMode_ == Ao3LibraryMode::BOOKMARKS) ? "Reindexing Bookmarks" : "Building AO3 Library", true);
+                              (libraryMode_ == Ao3LibraryMode::BOOKMARKS) ? "Recovering Bookmarks" :
+                              (libraryMode_ == Ao3LibraryMode::REPOSITORY) ? "Recovering Repository" : "Building AO3 Library", true);
 
-    // Progress bar
+    // Main retains its existing batch progress. Secondary recovery reports
+    // processed EPUBs against the full discovery count across 10/25/50 batches.
     int progressBarWidth = pageWidth - 120;
     int progressBarX = (pageWidth - progressBarWidth) / 2;
-    size_t processed = currentBookIndex - batchStartIndex;
-    GUI.drawProgressBar(renderer, Rect{progressBarX, centeredContentTop + 47, progressBarWidth, 20}, processed, batchCount);
+    const bool secondary = libraryMode_ != Ao3LibraryMode::REGULAR;
+    size_t processed = secondary ? successCount + failureCount + workIdSkipCount + movedSkipCount
+                                 : currentBookIndex - batchStartIndex;
+    const size_t total = secondary ? unindexedCount : batchCount;
+    GUI.drawProgressBar(renderer, Rect{progressBarX, centeredContentTop + 47, progressBarWidth, 20}, processed, total);
 
     char buf[128];
-    sprintf(buf, "%zu / %zu books", processed, batchCount);
+    sprintf(buf, "%zu / %zu books", processed, total);
     renderer.drawCenteredText(UI_10_FONT_ID, centeredContentTop + 117, buf);
 
     // Current book title
@@ -1305,7 +1311,10 @@ void Ao3IndexActivity::render(RenderLock&& lock) {
   }
   else if (state == State::DIR_BATCH_COMPLETE) {
     char buf[128];
-    sprintf(buf, "%zu / %zu books indexed. Index next %d?", successCount + failureCount, unindexedCount, batchSize);
+    const size_t done = (libraryMode_ == Ao3LibraryMode::REGULAR)
+                            ? successCount + failureCount
+                            : successCount + failureCount + workIdSkipCount + movedSkipCount;
+    sprintf(buf, "%zu / %zu books indexed. Index next %d?", done, unindexedCount, batchSize);
     renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 - 20, buf);
 
     sprintf(buf, "%zu succeeded, %zu failed", successCount, failureCount);
@@ -1333,7 +1342,10 @@ void Ao3IndexActivity::render(RenderLock&& lock) {
     }
 
     char buf[128];
-    sprintf(buf, "%zu book/s processed (%zu succeeded, %zu failed).", successCount + failureCount, successCount, failureCount);
+    const size_t done = (libraryMode_ == Ao3LibraryMode::REGULAR)
+                            ? successCount + failureCount
+                            : successCount + failureCount + workIdSkipCount + movedSkipCount;
+    sprintf(buf, "%zu book/s processed (%zu succeeded, %zu failed).", done, successCount, failureCount);
     renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 10, buf);
     if (movedSkipCount || workIdSkipCount || downloadMoveCount) {
       snprintf(buf, sizeof(buf), "%zu skipped, %zu same-work, %zu download-again",
