@@ -43,6 +43,7 @@ void Ao3FilterPanel::open() {
   pendingSavedSearches_ = activeSavedSearches_;
   overlayRowIndex_ = kRowFandom;
   barFocus_ = BarFocus::None;
+  clearButtonFocused_ = false;
   chipIndex_ = pendingState_.searchIn % kChipCount;
   skipNextConfirmRelease_ = false;
   pendingTouchOutcome_ = LoopOutcome::NONE;
@@ -108,6 +109,29 @@ void Ao3FilterPanel::onClearAll() {
   if (isRowDisabled(overlayRowIndex_)) {
     overlayRowIndex_ = kRowFandom;
   }
+}
+
+void Ao3FilterPanel::clearFilterRow(int row) {
+  if (row == kRowFandom) {
+    // Relationship belongs to its Fandom in Automatic and Folder Tree modes.
+    // Match the existing Fandom picker behavior to avoid an orphaned selection.
+    pendingState_.fandom[0] = '\0';
+    pendingState_.relationship[0] = '\0';
+    pendingState_.relationshipNoneOnly = false;
+    if (filterMode_ == FilterMode::FOLDER_TREE) {
+      folderTreeFandom_.clear();
+      folderTreeRelationship_.clear();
+    }
+  } else if (row == kRowRelationship) {
+    pendingState_.relationship[0] = '\0';
+    pendingState_.relationshipNoneOnly = false;
+    if (filterMode_ == FilterMode::FOLDER_TREE) folderTreeRelationship_.clear();
+  } else if (row == kRowRatingStatus) {
+    pendingState_.explicitFilter = 0;
+    pendingState_.statusMask = 0x07;
+    pendingState_.readingStatusMask = 0x07;
+  }
+  clearButtonFocused_ = false;
 }
 
 void Ao3FilterPanel::applySearchInput(const std::string& text, int scope) {
@@ -582,6 +606,7 @@ Ao3FilterPanel::LoopOutcome Ao3FilterPanel::loop() {
 
     if (mappedInput_.wasReleased(MappedInputManager::Button::Down)) {
       barFocus_ = BarFocus::None;
+      clearButtonFocused_ = false;
       if (mappedInput_.getHeldTime() >= 500) {
         overlayRowIndex_ = kRowConfirm;
       } else {
@@ -593,6 +618,7 @@ Ao3FilterPanel::LoopOutcome Ao3FilterPanel::loop() {
 
     if (mappedInput_.wasReleased(MappedInputManager::Button::Up)) {
       barFocus_ = BarFocus::None;
+      clearButtonFocused_ = false;
       if (mappedInput_.getHeldTime() >= 500) {
         overlayRowIndex_ = kRowConfirm;
       } else {
@@ -603,7 +629,9 @@ Ao3FilterPanel::LoopOutcome Ao3FilterPanel::loop() {
     }
 
     if (mappedInput_.wasReleased(MappedInputManager::Button::Right)) {
-      if (overlayRowIndex_ == kRowSearch && barFocus_ == BarFocus::Chips) {
+      if (clearButtonFocused_) {
+        clearButtonFocused_ = false;
+      } else if (overlayRowIndex_ == kRowSearch && barFocus_ == BarFocus::Chips) {
         chipIndex_ = static_cast<uint8_t>((chipIndex_ + 1) % kChipCount);
       } else if (overlayRowIndex_ == kRowSearch && barFocus_ != BarFocus::None) {
         if (isMultiSearchPending()) {
@@ -623,7 +651,10 @@ Ao3FilterPanel::LoopOutcome Ao3FilterPanel::loop() {
     }
 
     if (mappedInput_.wasReleased(MappedInputManager::Button::Left)) {
-      if (overlayRowIndex_ == kRowSearch && barFocus_ == BarFocus::Chips) {
+      if (overlayRowIndex_ >= kRowFandom && overlayRowIndex_ <= kRowRatingStatus &&
+          !clearButtonFocused_) {
+        clearButtonFocused_ = true;
+      } else if (overlayRowIndex_ == kRowSearch && barFocus_ == BarFocus::Chips) {
         chipIndex_ = static_cast<uint8_t>((chipIndex_ + kChipCount - 1) % kChipCount);
       } else if (overlayRowIndex_ == kRowSearch && barFocus_ != BarFocus::None) {
         if (isMultiSearchPending()) {
@@ -650,6 +681,11 @@ Ao3FilterPanel::LoopOutcome Ao3FilterPanel::loop() {
     }
 
     if (mappedInput_.wasReleased(MappedInputManager::Button::Confirm)) {
+      if (clearButtonFocused_) {
+        clearFilterRow(overlayRowIndex_);
+        hostActivity_.requestUpdate(true);
+        return LoopOutcome::HANDLED;
+      }
       return activateOverlayRow(overlayRowIndex_);
     }
 
@@ -760,6 +796,7 @@ void Ao3FilterPanel::setupOverlayUi() {
   uiHost_.app.on(ACTION_OVERLAY_BAR_ZONE, &Ao3FilterPanel::onOverlayActionTrampoline, this);
   uiHost_.app.on(ACTION_OVERLAY_CHIP, &Ao3FilterPanel::onOverlayActionTrampoline, this);
   uiHost_.app.on(ACTION_OVERLAY_CLEAR_ALL, &Ao3FilterPanel::onOverlayActionTrampoline, this);
+  uiHost_.app.on(ACTION_OVERLAY_FILTER_CLEAR, &Ao3FilterPanel::onOverlayActionTrampoline, this);
   uiHost_.app.setScreen(&Ao3FilterPanel::overlayScreenTrampoline, this);
 }
 
@@ -794,6 +831,16 @@ void Ao3FilterPanel::onOverlayActionTrampoline(const freeink::ui::ActionEvent& e
     self->hostActivity_.requestUpdate(true);
     return;
   }
+  if (event.action == ACTION_OVERLAY_FILTER_CLEAR) {
+    if (barFocused) {
+      self->barFocus_ = BarFocus::None;
+    } else {
+      self->overlayRowIndex_ = event.value;
+      self->clearFilterRow(event.value);
+    }
+    self->hostActivity_.requestUpdate(true);
+    return;
+  }
   if (event.action == ACTION_OVERLAY_CHIP) {
     self->onChip(event.value);
     self->pendingTouchOutcome_ = LoopOutcome::OPEN_KEYBOARD;
@@ -821,6 +868,7 @@ void Ao3FilterPanel::onOverlayActionTrampoline(const freeink::ui::ActionEvent& e
     return;
   }
   if (event.action == ACTION_OVERLAY_ROW) {
+    self->clearButtonFocused_ = false;
     const int hitRow = event.value;
     if (barFocused && hitRow != kRowSearch) {
       self->barFocus_ = BarFocus::None;
@@ -1313,9 +1361,14 @@ void Ao3FilterPanel::buildOverlayScreen(UiAppHost::UiScreen& screen) {
                   fui::Paint::dither(fui::Color::LightGray), 6);
     }
 
-    // Label text — always draw in black; dimming is handled via checkerboard dither in renderOverlay()
+    // Reserve a full-height square at the leading edge for each independent filter clear.
+    const bool hasClear = row >= kRowFandom && row <= kRowRatingStatus;
+    const int clearSize = boxH - 2;  // exactly 1px of clearance above/below
+    const int clearX = margin + 1;
+    const int clearY = boxY + 1;
+    const int labelX = hasClear ? clearX + clearSize + 9 : margin + 12;
     const int valW = renderer_.getTextWidth(UI_10_FONT_ID, val);
-    target.text(makeRect(margin + 12, textY, screenWidth - 2 * margin - 24, lineH), label,
+    target.text(makeRect(labelX, textY, screenWidth - margin - labelX - 12, lineH), label,
                 bodyStyle);
 
     // Value text
@@ -1331,8 +1384,41 @@ void Ao3FilterPanel::buildOverlayScreen(UiAppHost::UiScreen& screen) {
     }
 
     if (!disabled && !barFocused) {
-      registerHit(makeRect(margin, boxY, screenWidth - 2 * margin, boxH), ACTION_OVERLAY_ROW,
+      // Do not overlap the clear square's hit area with the ordinary row action.
+      const int hitX = hasClear ? clearX + clearSize + 1 : margin;
+      registerHit(makeRect(hitX, boxY, screenWidth - margin - hitX, boxH), ACTION_OVERLAY_ROW,
                   static_cast<int16_t>(row));
+    }
+    if (hasClear) {
+      const bool active = row == kRowFandom ? pendingState_.fandom[0] != '\0'
+          : row == kRowRelationship
+              ? (pendingState_.relationship[0] != '\0' || pendingState_.relationshipNoneOnly)
+              : (pendingState_.explicitFilter != 0 ||
+                 (pendingState_.statusMask & 0x07) != 0x07 ||
+                 (pendingState_.readingStatusMask & 0x07) != 0x07);
+      const auto border = fui::Paint::solid(active ? fui::Color::Black : fui::Color::LightGray);
+      const auto square = makeRect(clearX, clearY, clearSize, clearSize);
+      target.fill(square, active ? fui::Paint::solid(fui::Color::White)
+                                 : fui::Paint::dither(fui::Color::LightGray), 5);
+      target.stroke(square, border, 1, 5);
+      if (active) {
+        const int pad = std::max(5, clearSize / 4);
+        target.line(fui::Point{static_cast<int16_t>(clearX + pad),
+                               static_cast<int16_t>(clearY + pad)},
+                    fui::Point{static_cast<int16_t>(clearX + clearSize - 1 - pad),
+                               static_cast<int16_t>(clearY + clearSize - 1 - pad)}, 1, border);
+        target.line(fui::Point{static_cast<int16_t>(clearX + clearSize - 1 - pad),
+                               static_cast<int16_t>(clearY + pad)},
+                    fui::Point{static_cast<int16_t>(clearX + pad),
+                               static_cast<int16_t>(clearY + clearSize - 1 - pad)}, 1, border);
+      }
+      if (clearButtonFocused_ && overlayRowIndex_ == row) {
+        target.stroke(makeRect(clearX + 2, clearY + 2, clearSize - 4, clearSize - 4),
+                      fui::Paint::solid(fui::Color::Black), 1, 4);
+      }
+      if (!barFocused) {
+        registerHit(square, ACTION_OVERLAY_FILTER_CLEAR, static_cast<int16_t>(row));
+      }
     }
   };
 
@@ -1485,7 +1571,7 @@ void Ao3FilterPanel::renderOverlay() {
     const int textPadY = isTouch ? std::max(0, (spec.h - lineH) / 2) : 6;
     const int rowY = boxY + textPadY;
     for (int py = rowY; py < rowY + lineH; py++) {
-      for (int px = margin + 12; px < screenWidth - margin - 12; px++) {
+      for (int px = margin + spec.h + 10; px < screenWidth - margin - 12; px++) {
         if ((px + py) % 2 == 0) renderer_.drawPixel(px, py, false);
       }
     }

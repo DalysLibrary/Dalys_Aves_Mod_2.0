@@ -235,6 +235,7 @@ class Ao3FilterPanel {
   void onSave();
   void onClear();
   void onClearAll();
+  void clearFilterRow(int row);
 
   std::vector<uint32_t> allowedHashes_;
   bool allowedHashesBuilt_ = false;
@@ -245,6 +246,7 @@ class Ao3FilterPanel {
   std::vector<uint32_t> tagOnlyHashes_;
   int overlayRowIndex_ = kRowFandom;
   BarFocus barFocus_ = BarFocus::None;
+  bool clearButtonFocused_ = false;
   uint8_t chipIndex_ = 0;
   bool skipNextConfirmRelease_ = false;
   bool isSearchSaved_ = false;
@@ -258,6 +260,7 @@ class Ao3FilterPanel {
   static constexpr freeink::ui::ActionId ACTION_OVERLAY_BAR_ZONE = 3;
   static constexpr freeink::ui::ActionId ACTION_OVERLAY_CHIP = 4;
   static constexpr freeink::ui::ActionId ACTION_OVERLAY_CLEAR_ALL = 5;
+  static constexpr freeink::ui::ActionId ACTION_OVERLAY_FILTER_CLEAR = 6;
 
   void configureOverlayFonts();
   void restoreScaleFonts();

@@ -1,30 +1,41 @@
-# AvesO3 technical changelog — cumulative notes
+# Batch 1 — developer-facing changelog
 
-This document records supplied-fork changes and the present correction iteration. It is **not** a validated diff against the latest live PinUIRestyle GitHub repository: that remote base was not available in this environment. Earlier customization history is recorded in `AVESO3_CUSTOMIZATION_MANIFEST.md` and the supplied source itself. The source comparison for this correction is against the exact uploaded firmware archive, not an assumed upstream revision.
+## Exact baseline and integrity
 
-## 17 December 2026 — corrections for supplied AvesO3 baseline
+Customized archive: `Dalys_Aves_Mod_2.0-DalysLibrary-indexing-2ndary-indexes-rework.txt` (binary ZIP), successfully read and integrity-checked. All four original source files extracted byte-for-byte from its `src/activities/home/` directory and edited directly. No Git commit, branch SHA or artifact incorporation history was provided, so none is assumed. An independently uploaded `AvesO3-PinUIRestyle (2).txt` (binary ZIP) was read for a limited comparison: all four customized files already diverge from upstream, and the new changes were based exclusively on the customized source. This is NOT a whole-repository upstream merge analysis.
 
-Input firmware: `Dalys_Aves_Mod_2.0-DalysLibrary-merge-with-2.0-indexing-changes.txt` (ZIP bytes under a `.txt` extension). Input patch: `AVESO3-pinned-SDK-corrections-SOURCE-NOT-FLASH-READY.txt` (ZIP bytes under a `.txt` extension; internal `AVESO3-pinned-SDK-firmware-corrections.patch`). The supplied baseline and previous patch were both validated as ZIPs and the patch applied with `git apply --check` before modification. SDK files were not changed.
+## Approved source files (no others modified)
 
-Changed firmware files relative to the uploaded baseline:
+1. `src/activities/home/Ao3LibraryActivity.cpp`
+   - `loop()` MANAGE_PANEL: one selectable recovery row in Bookmarks/Repository; wrap/navigation, hit handling and panel dimensions agree. Removed the secondary `Ao3IndexMode::SINGLE` management command **intentionally**, as later explicitly approved. The existing directory recovery dispatch remains intact; Main's `Index New Books`/`Settings` code branches are left intact.
+   - `renderManagePanel()`: secondary row count one and height 156px rather than 216px; same Main 216px height, labels, and two actions. Retained progress/navigation, cache and store handling.
+2. `src/activities/home/BookActionActivity.cpp`
+   - `buildScreen()`: bottom physical EPUB path display has an outlined rounded rectangle and an additional tap hit area mapped to the original last `ACTION_ROW`. It uses the original logical Browse action, preserving its existing FileBrowserActivity constructor, originating-path deletion return and tombstone handling. Path text stays SMALL/REGULAR; selection visually highlights the button; the preexisting menu list, its separate Browse row, timestamp and all other actions remain.
+   - No changes to `logicalRow()`, `listCount()`, `activateIndex()`, status persistence, delete or file-browser source. In FULL mode from all AO3 libraries, the path logical row is still last and `Reindex Book` still appears for non-archived EPUBs.
+3. `src/activities/home/Ao3FilterPanel.cpp`
+   - `clearFilterRow()`: three minimal independent pending-state reset paths; Fandom additionally resets dependent Relationship, as separately approved on 18 December, consistent with preexisting Fandom picker behavior. Folder Tree names are synchronized. No persistent index, TSV or search logic changes.
+   - `setupOverlayUi()`/`onOverlayActionTrampoline()`: register and route dedicated clear-square touch actions, with distinct nonoverlapping row-hit areas. `loop()` adds keyboard Left-to-focus/Right-to-unfocus and Confirm for the clear square on the three rows. The search-bar X and Clear All logic remain.
+   - `buildOverlayScreen()`: square size `rowHeight - 2` (1px top/bottom clearance), white/black+X active, grey/no X inactive, layout shifts filter-row label to the right. Original row value rendering and confirmation remain. Disabled relationship text checkerboard starts to the right of clear square to leave it visible.
+4. `src/activities/home/Ao3FilterPanel.h`
+   - Added one action ID, private helper and 1-bit focus state to support the above. Existing UI row definitions and filter state structures are not modified.
 
-- `src/activities/home/Ao3IndexActivity.cpp` — collision log/rename protection; configured maintenance folders and exclusions; deferred repair confirmation; separate secondary folder scan and Work ID handling; no index-format changes.
-- `src/activities/home/Ao3IndexActivity.h` — repair state and owning-index routing for SINGLE; existing `Ao3Librarian::owningIndex` and `Ao3Paths::indexPathFor` continue to determine destination.
-- `src/activities/home/Ao3LibraryActivity.cpp` — AO3 origin-aware return after browser deletion; secondary missing-record recovery as a DIRECTORY job; **restored** the separate `Reindex Selected Book` (SINGLE job) in Bookmarks/Repository management alongside recovery, with row navigation and touch handling for both actions.
-- `src/activities/home/Ao3LibraryActivity.h` — comment documents the two secondary panel actions (no new persistent state).
-- `src/activities/home/BookActionActivity.cpp` — path, modified timestamp, browse location and AO3-only Move-to-Read visibility; **removed the `!isBookmarked` restriction** from BOTH the FULL long-press `logicalRow` and `listCount`, retaining Reindex Book for bookmarked members as well as Main and Repository.
-- `src/activities/home/BookActionActivity.h` — consistent UI method declarations.
-- `scripts/validate_ao3_customization.py` and `scripts/validate_indexing_folder.py` — existing static contract assertions updated and new assertions for BOTH reindex entry points and original owning-index routing.
-- `README.md` — accessible use instructions and risk disclosure.
-- `TECHNICAL_CHANGELOG.md` — updated cumulative technical record.
-- `AVESO3_CUSTOMIZATION_MANIFEST.md` — updated to align with current maintenance and reindex behavior.
+## Preservation / regression checklist
 
-Core safeguards: No alterations to `src/Ao3Librarian.cpp` binary index record writer, `src/Ao3CompactIndexRecord.h` layout, `src/Ao3Paths.h`, or `src/activities/Ao3ArchiveHelper.cpp` transfer defaults. For a single existing file, the target index is resolved by `owningIndex(hash)` and `Ao3Librarian::scrape` chooses the existing owner for non-batch writes. The pre-existing per-book reindex handler in `BookActionActivity::activateIndex` still launches `Ao3IndexMode::SINGLE`. The extra secondary panel action uses that same activity mode with the selected file path.
+- Main AO3 management: retained two rows and handlers. Bookmarks/Repository: recovery retained and redundant selected-book reindex intentionally removed, one row on touch and hardware input.
+- Long-press per-book Reindex Book: unchanged BookAction logical row and SINGLE dispatch, reachable from all three AO3 library modes via unchanged `BookActionMode::FULL, true` call. `!isAlreadyArchived` original visibility condition unchanged; secondary physical-folder detections continue to exclude Bookmarks/Repository as before.
+- Existing directory index/progress, 10/25/50 batch options: no indexing source changes.
+- Status/progress synchronization, Work IDs, cross-index duplicate protection, transfer settings, old index format, PSRAM limits: not touched; **not behaviorally device-validated**.
+- Browse Files existing deletion, tombstoning, return boundary: no FileBrowserActivity changes. BookAction case 11 preserved. New tap target delegates to that existing case.
+- TSV reading/update, search-bar X, sorting, saved searches, searches and current filters: no engine changes; new clear actions only update pending filter state.
+- No SDK, indexing, membership tracking, storage-format or unrelated source file changed. No search exclusion feature in this batch.
 
-Known limitations and behavioral boundaries: Secondary recovery uses physical secondary folders only; memberships left physically in Main cannot be inferred if the secondary index is missing. Index-only transfers remain the default and are not retroactively reorganized. Collisions do not overwrite existing files. On-device repair still mutates the input EPUB in place after warning, and no original is saved under `02 REPAIRED`. SDK dependency is still the pinned submodule; no SDK replacement is provided.
+## Performance, data safety, upstream compatibility
 
-Verification at packaging: `git apply --check` passed on the exact extracted archive and the patch applied. Both Python validation scripts passed, Python syntax compilation passed, and an isolated C++20 host-compiled test executed the verbatim `BookActionActivity::logicalRow` and `listCount` method bodies over all 256 boolean/mode combinations and passed. This is a **unit-level menu logic check**, not a firmware build. PlatformIO was not installed, clang-format was unavailable, a fully populated SDK checkout was not present in the firmware ZIP, GitHub access was blocked in this environment, and no device testing or independent firmware handoff reviews were completed. Build and runtime safety **remain unverified**.
+New filter clearing uses fixed-size field resets, no SD access. New clear icons use rectangle/line primitives; no icon asset or SDK change. The path button reuses an existing browser action and renders two text lines. The custom source differs from the uploaded upstream implementation and has not been rebased; these localized edits should be reviewed when merging future upstream updates. No data format changed. Existing recovery remains constrained by physical file location; do not rely on it as a lossless rebuild.
 
-## Previously supplied baseline — earlier customization features (unchanged by this correction unless noted above)
+## Validation performed / NOT performed
 
-The supplied source already contains three AO3 indexes, 239-byte records, distinct Main/Bookmarks/Repository library views, path-hash and Work ID duplicate protections, index-only transfer by default, the one shared optional EPUB-movement setting, full OPF-subject capture via streaming TSV staging, reading status filters, Additional Tags search, end-of-book actions, and removal of the old EPUB refresh tool. These are baseline features, not newly introduced by the 17 December correction. For individual mechanisms inspect `src/Ao3Librarian.cpp`, `src/Ao3TagTextSearch.cpp`, `src/Ao3CompactIndexRecord.h`, `src/activities/Ao3ArchiveHelper.cpp`, and `AVESO3_CUSTOMIZATION_MANIFEST.md`.
+- Performed: source ZIP integrity check; four-file exact-scope check; static assertions for primary/secondary action labels and handlers, browse routing, timestamp, button framing and filter-clear registrations; compiled/ran a standalone C++ menu mapping test (384 iterations of 128 representative flag combinations repeated for three equivalent AO3 long-press contexts); compiled/ran actual new independent clear implementation in a small C++ mock of the pending state; ZIP integrity and byte-equality verification with packaged replacements.
+- NOT performed: full firmware PlatformIO compile (toolchain/SDK submodule not provisioned in the test container); firmware link; graphical screenshot / screen fit; on-device touch/button response; physical SD deletion/tombstoning; all 8 RC target builds; EEGO A4 or X4 Pro hardware tests; performance benchmark.
+
+Verdict: all three Batch 1 feature groups are implemented at source level; full build and device behavior **not verified**. Upload only to an isolated TEST branch, not a release branch. Additional adjustments requiring new source paths or Batch 2 actions require new approval.
