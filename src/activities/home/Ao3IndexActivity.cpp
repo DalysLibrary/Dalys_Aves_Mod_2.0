@@ -1,4 +1,5 @@
 #include "Ao3IndexActivity.h"
+#include "../../Ao3TagTextSearch.h"
 #include "SilentRestart.h"
 #include <FontCacheManager.h>
 #include <HalStorage.h>
@@ -210,6 +211,11 @@ void Ao3IndexActivity::onEnter() {
   Activity::onEnter();
   LOG_INF("AO3I", "enter     maxAlloc=%u free=%u", (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getFreeHeap());
 
+  // Complete any pending batch after a reset/power loss before starting new work.
+  if (!Ao3TagTextSearch::commitPending()) {
+    LOG_DBG("AO3I", "No tag updates committed (none pending, or storage unavailable)");
+  }
+
   // Initialize FreeInkUI
   resetUi();
   app.on(ACTION_BACK, onActionTrampoline, this);
@@ -377,6 +383,12 @@ void Ao3IndexActivity::runHeapCheck() {
 void Ao3IndexActivity::loadSettings() {
   ao3Folder = "";
   excludedFolders.clear();
+  if (libraryMode_ == Ao3LibraryMode::REGULAR) {
+    for (const char* root : {"/Skipped AO3", "/01 To Redownload", "/02 Repaired"}) {
+      Storage.mkdir(root, true);  // create only, never remove existing files
+      excludedFolders.emplace_back(root);
+    }
+  }
 
   if (libraryMode_ == Ao3LibraryMode::BOOKMARKS) {
     ao3Folder = Ao3Paths::BOOKMARKS_FOLDER;
@@ -466,7 +478,8 @@ bool Ao3IndexActivity::isExcluded(const std::string& path) const {
     return true;
   }
   for (const auto& excl : excludedFolders) {
-    if (path == excl) return true;
+    if (path == excl || (path.size() > excl.size() &&
+        path.compare(0, excl.size(), excl) == 0 && path[excl.size()] == '/')) return true;
   }
   return false;
 }
@@ -557,7 +570,11 @@ void Ao3IndexActivity::tickSingleSniffing() {
     RenderLock lock;
     GfxRenderer::FrameBufferLoan loan(renderer);
     Epub epub(targetPath, "/.crosspoint");
-    pub = epub.sniffPublisher();
+    HalFile tagBook;
+    const uint32_t hash = static_cast<uint32_t>(std::hash<std::string>{}(targetPath));
+    tagStageReady_ = Ao3TagTextSearch::beginBook(hash, tagBook);
+    pub = epub.sniffPublisher(tagStageReady_ ? &tagBook : nullptr);
+    if (tagStageReady_) tagBook.close();
   }
 
   // Transform to lowercase for case-insensitive comparison
@@ -612,6 +629,13 @@ void Ao3IndexActivity::tickSingleScraping() {
     }
   }
   LOG_INF("AO3I", "single post minFree=%u ok=%d", (unsigned)ESP.getMinFreeHeap(), success);
+  if (success && !skippedByWorkId && tagStageReady_) {
+    HalFile staged = Storage.open("/.crosspoint/ao3_tag_book.tmp", O_RDWR | O_AT_END);
+    if (staged) Ao3TagTextSearch::finishBook(staged, true);
+    Ao3TagTextSearch::commitPending();
+  } else {
+    Storage.remove("/.crosspoint/ao3_tag_book.tmp");
+  }
   if (success && skippedByWorkId) {
     state = State::ERROR;
     errorMessage = "Same AO3 work is already in Bookmarks or Repository. Candidate recorded.";
@@ -892,10 +916,16 @@ void Ao3IndexActivity::tickDirIndexing() {
       RenderLock lock;
       GfxRenderer::FrameBufferLoan loan(renderer);
       Epub candidate(filePath, "/.crosspoint");
-      publisher = candidate.sniffPublisher();
+      HalFile tagBook;
+      tagStageReady_ = Ao3TagTextSearch::beginBook(
+          static_cast<uint32_t>(std::hash<std::string>{}(filePath)), tagBook);
+      publisher = candidate.sniffPublisher(tagStageReady_ ? &tagBook : nullptr);
+      if (tagStageReady_) tagBook.close();
     }
     if (!publisher.empty() && !isAo3Publisher(publisher) &&
         !moveToSkippedAo3(filePath, ao3Folder).empty()) {
+      Storage.remove("/.crosspoint/ao3_tag_book.tmp");
+      tagStageReady_ = false;
       movedSkipCount++;
       currentBookIndex++;
       requestUpdate(true);
@@ -905,6 +935,7 @@ void Ao3IndexActivity::tickDirIndexing() {
   LOG_INF("AO3I", "pre  #%u maxAlloc=%u free=%u", (unsigned)currentBookIndex,
           (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getFreeHeap());
 
+  if (libraryMode_ != Ao3LibraryMode::REGULAR) tagStageReady_ = false;
   bool indexedOk = false;
   bool skippedByWorkId = false;
   bool loadedOk = false;
@@ -915,7 +946,19 @@ void Ao3IndexActivity::tickDirIndexing() {
     Epub epub(filePath, "/.crosspoint");
     loadedOk = epub.load(true, true, true);
     if (loadedOk) {
-      looksLikeAo3 = isAo3Publisher(epub.sniffPublisher()) || !epub.getAo3WorkId().empty() ||
+      // Main has captured subjects during its existing publisher sniff above.
+      // Secondary libraries need the same capture for their explicit reindex.
+      std::string publisher;
+      if (libraryMode_ != Ao3LibraryMode::REGULAR) {
+        HalFile tagBook;
+        tagStageReady_ = Ao3TagTextSearch::beginBook(
+            static_cast<uint32_t>(std::hash<std::string>{}(filePath)), tagBook);
+        publisher = epub.sniffPublisher(tagStageReady_ ? &tagBook : nullptr);
+        if (tagStageReady_) tagBook.close();
+      } else {
+        publisher = epub.sniffPublisher();
+      }
+      looksLikeAo3 = isAo3Publisher(publisher) || !epub.getAo3WorkId().empty() ||
                      Ao3Librarian::sniffNativeAo3Preface(epub);
       currentBookTitle = epub.getTitle();
       indexedOk = Ao3Librarian::scrape(
@@ -927,6 +970,13 @@ void Ao3IndexActivity::tickDirIndexing() {
 
   LOG_INF("AO3I", "post #%u maxAlloc=%u minFree=%u ok=%d", (unsigned)currentBookIndex,
           (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getMinFreeHeap(), indexedOk);
+
+  if (indexedOk && !skippedByWorkId && tagStageReady_) {
+    HalFile staged = Storage.open("/.crosspoint/ao3_tag_book.tmp", O_RDWR | O_AT_END);
+    if (staged) Ao3TagTextSearch::finishBook(staged, true);
+  } else {
+    Storage.remove("/.crosspoint/ao3_tag_book.tmp");
+  }
 
   if (!indexedOk && loadedOk && !looksLikeAo3 && libraryMode_ == Ao3LibraryMode::REGULAR &&
       !moveToSkippedAo3(filePath, ao3Folder).empty()) {
@@ -948,6 +998,7 @@ void Ao3IndexActivity::tickDirIndexing() {
 }
 
 void Ao3IndexActivity::finishIndexing(bool lastBatch) {
+  Ao3TagTextSearch::commitPending();
   repairThenComplete = lastBatch;
   if (libraryMode_ == Ao3LibraryMode::REGULAR && !damagedBooks.empty()) {
     state = State::DIR_REPAIR;
@@ -959,6 +1010,7 @@ void Ao3IndexActivity::finishIndexing(bool lastBatch) {
 
 void Ao3IndexActivity::tickDirRepair() {
   if (damagedBooks.empty()) {
+    Ao3TagTextSearch::commitPending();
     state = repairThenComplete ? State::DIR_COMPLETE : State::DIR_BATCH_COMPLETE;
     requestUpdate(true);
     return;

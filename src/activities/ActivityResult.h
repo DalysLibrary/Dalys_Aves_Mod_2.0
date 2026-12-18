@@ -86,6 +86,7 @@ struct FilePathResult {
 
 struct BookActionResult {
   bool deleted = false;
+  bool deletedInBrowser = false;  // physical EPUB already removed by Browse Files
   bool modified = false;
   bool indexingCompleted = false;
   bool removedFromList   = false;

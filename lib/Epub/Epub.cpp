@@ -1439,12 +1439,15 @@ class PublisherParser final : public Print {
     START,
     IN_PACKAGE,
     IN_METADATA,
-    IN_DC_PUBLISHER
+    IN_DC_PUBLISHER,
+    IN_DC_SUBJECT
   };
 
   size_t remainingSize;
   XML_Parser parser = nullptr;
   ParserState state = START;
+  Print* subjectSink;
+  bool subjectSeen = false;
 
   static void startElement(void* userData, const XML_Char* name, const XML_Char** atts) {
     auto* self = static_cast<PublisherParser*>(userData);
@@ -1457,6 +1460,13 @@ class PublisherParser final : public Print {
       self->state = IN_METADATA;
       return;
     }
+    if (self->state == IN_METADATA &&
+        (strcmp(name, "dc:subject") == 0 || strcmp(name, "subject") == 0)) {
+      if (self->subjectSink && self->subjectSeen) self->subjectSink->print(" | ");
+      self->subjectSeen = true;
+      self->state = IN_DC_SUBJECT;
+      return;
+    }
     if (self->state == IN_METADATA && strcmp(name, "dc:publisher") == 0) {
       self->state = IN_DC_PUBLISHER;
       return;
@@ -1467,12 +1477,22 @@ class PublisherParser final : public Print {
     auto* self = static_cast<PublisherParser*>(userData);
     if (self->state == IN_DC_PUBLISHER) {
       self->publisher.append(s, len);
+    } else if (self->state == IN_DC_SUBJECT && self->subjectSink) {
+      // Preserve all UTF-8 text and entities decoded by Expat; TSV control
+      // characters become spaces so they cannot split a row or column.
+      for (int i = 0; i < len; ++i) {
+        const uint8_t b = static_cast<uint8_t>(s[i]);
+        self->subjectSink->write(b == '\t' || b == '\r' || b == '\n' ? ' ' : b);
+      }
     }
   }
 
   static void endElement(void* userData, const XML_Char* name) {
     auto* self = static_cast<PublisherParser*>(userData);
-    if (self->state == IN_DC_PUBLISHER && strcmp(name, "dc:publisher") == 0) {
+    if (self->state == IN_DC_SUBJECT &&
+        (strcmp(name, "dc:subject") == 0 || strcmp(name, "subject") == 0)) {
+      self->state = IN_METADATA;
+    } else if (self->state == IN_DC_PUBLISHER && strcmp(name, "dc:publisher") == 0) {
       self->state = IN_METADATA;
     } else if (self->state == IN_METADATA && (strcmp(name, "metadata") == 0 || strcmp(name, "opf:metadata") == 0)) {
       self->state = IN_PACKAGE;
@@ -1484,7 +1504,7 @@ class PublisherParser final : public Print {
  public:
   std::string publisher;
 
-  explicit PublisherParser(const size_t xmlSize) : remainingSize(xmlSize) {}
+  explicit PublisherParser(const size_t xmlSize, Print* sink) : remainingSize(xmlSize), subjectSink(sink) {}
   ~PublisherParser() override {
     if (parser) {
       XML_StopParser(parser, XML_FALSE);
@@ -1526,7 +1546,7 @@ class PublisherParser final : public Print {
 };
 } // namespace
 
-std::string Epub::sniffPublisher() const {
+std::string Epub::sniffPublisher(Print* subjectSink) const {
   std::string opfPath;
   if (!findContentOpfFile(&opfPath)) {
     return "";
@@ -1537,7 +1557,7 @@ std::string Epub::sniffPublisher() const {
     return "";
   }
 
-  PublisherParser parser(opfSize);
+  PublisherParser parser(opfSize, subjectSink);
   if (!parser.setup()) {
     return "";
   }
