@@ -24,7 +24,7 @@ checks = {
  'AO3 avoids second deletion': '!actionRes->deletedInBrowser' in ao3,
  'repair is explicitly consented': all(k in index for k in ('DIR_REPAIR_CONFIRM', 'SINGLE_REPAIR_CONFIRM', 'No untouched copy is saved.', 'Skip leaves damaged EPUBs untouched.')),
  'secondary missing-entry recovery': all(k in ao3 for k in ('Recover Missing Bookmarks', 'Recover Missing Repository', 'Ao3IndexMode::DIRECTORY')),
- 'secondary selected-book reindex coexists with recovery': all(k in ao3 for k in ('Reindex Selected Book', 'Ao3IndexMode::SINGLE, bookPath', 'managePanelRowIndex == 1 && mode_ != Ao3LibraryMode::REGULAR')),
+ 'secondary management retains recovery, not selected-book reindex': all(k in ao3 for k in ('Recover Missing Bookmarks', 'Recover Missing Repository', 'Ao3IndexMode::DIRECTORY', 'availableRows = mode_ == Ao3LibraryMode::REGULAR ? 2 : 1')) and 'Reindex Selected Book' not in ao3 and 'Ao3IndexMode::SINGLE, filePath' in book,
  'collision checks never rename duplicates': 'reportCollision("REDOWNLOAD"' in index and 'reportCollision("SKIPPED"' in index and ' (" + std::to_string(suffix)' not in index,
  'return to originating library': 'activityManager.goToAo3Library(0, Ao3LibraryMode::REGULAR)' not in ao3,
  'move to read remains in regular browse': 'case 10: rowTitles[i] = "Move to Read Folder"' in book and '!fromAo3Library' in book,

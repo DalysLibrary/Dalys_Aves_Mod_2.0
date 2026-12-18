@@ -20,5 +20,11 @@ bool commitPending();
 
 // Streams the PC-generated TSV, plus committed on-device additions.
 void collectMatches(const std::string& query, std::vector<uint32_t>& hashes);
+// Tags-only exclusion queries: one buffered scan for the continuous positive
+// phrase and all excluded terms. Empty positive = exclusion-only search.
+void collectMatchesWithExclusions(const std::string& positive,
+                                  const std::vector<std::string>& excluded,
+                                  std::vector<uint32_t>& positiveHashes,
+                                  std::vector<uint32_t>& excludedHashes);
 
 }  // namespace Ao3TagTextSearch
