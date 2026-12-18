@@ -25,6 +25,7 @@ indexer = text("src/activities/home/Ao3IndexActivity.cpp")
 filter_cpp = text("src/activities/home/Ao3FilterPanel.cpp")
 filter_h = text("src/activities/home/Ao3FilterPanel.h")
 library = text("src/activities/home/Ao3LibraryActivity.cpp")
+book_actions = text("src/activities/home/BookActionActivity.cpp")
 settings = text("src/activities/home/Ao3LibrarySettingsActivity.cpp")
 archive = text("src/activities/Ao3ArchiveHelper.cpp")
 end = text("src/activities/reader/Ao3EndOfBookActivity.cpp")
@@ -44,7 +45,7 @@ require("Main indexing loads both secondary indexes", all(token in indexer for t
     "Ao3Paths::BOOKMARKS_INDEX", "Ao3Paths::REPOSITORY_INDEX", "collectWorkIdHashes")))
 require("Work-ID duplicates are classified without deleting files", all(token in librarian for token in (
     "same-path-replacement", "updated-version", "second-physical-copy", "recordDuplicateCandidate")))
-require("unsupported EPUBs move to Skipped AO3", 'archiveRoot = "/Skipped AO3"' in indexer)
+require("unsupported EPUBs move to AO3 Library Skipped", 'archiveRoot = "/AO3 Library Skipped"' in indexer)
 require("damaged EPUB repair and download-again handling remain", all(token in indexer for token in (
     "patchZipHeaders", "salvageDamaged", "moveToDownloadAgain", "DIR_REPAIR")))
 require("reading filter has Unread Reading Finished", all(token in filter_cpp for token in (
@@ -66,13 +67,25 @@ require("EPUB refresh tools and trackers have been removed", "Ao3RefreshActivity
         "Ao3RefreshActivity" not in settings and "Refresh Updated EPUBs" not in settings and
         "Ao3UpdateTracker" not in librarian and "Ao3UpdateTracker" not in receive and
         "Ao3UpdateTracker" not in sync)
-require("manual reindex in secondary libraries uses native indexing", "Reindex Selected Book" in library and
-        "Ao3IndexMode::SINGLE" in library and "mode_), handler" in library)
+require("secondary recovery uses native directory indexing", "Recover Missing Bookmarks" in library and
+        "Recover Missing Repository" in library and "Ao3IndexMode::DIRECTORY" in library and "mode_), handler" in library)
+require("secondary panel retains its original selected-book reindex",
+        "Reindex Selected Book" in library and "Ao3IndexMode::SINGLE, bookPath" in library and
+        "managePanelRowIndex == 1 && mode_ != Ao3LibraryMode::REGULAR" in library and
+        '"Refresh the selected book in this library"' in library)
+require("single-book reindex is available to bookmarked and repository books",
+        book_actions.count("if (isEpub && !isAlreadyArchived)") == 2 and
+        "Ao3IndexMode::SINGLE, filePath" in book_actions and
+        "if (isEpub && !isAlreadyArchived && !isBookmarked)" not in book_actions)
+require("single-book reindex preserves existing index ownership",
+        "Ao3Librarian::owningIndex(hash)" in text("src/activities/home/Ao3IndexActivity.h") and
+        "const char* owner = batchState ? nullptr : owningIndex(rec.cacheHash);" in librarian)
 require("Repository is available from Home", "onRepositoryOpen" in home and "AO3 Repository" in home)
-require("secondary settings action is disabled", "executeManagePanel = mode_ == Ao3LibraryMode::REGULAR" in library and
-        "enabled = i == 0 || mode_ == Ao3LibraryMode::REGULAR" in library)
+require("secondary Settings replaced by selected-book reindex (only with entries)",
+        "executeManagePanel = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty()" in library and
+        "enabled = i == 0 || mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty()" in library)
 require("auto folder indexing is Main-only", "mode_ == Ao3LibraryMode::REGULAR && autoIndexOnOpen_" in library)
-require("secondary management uses selected-book indexing",
+require("secondary management uses explicit recovery",
         "managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR" in library and
         "std::make_unique<Ao3IndexActivity>" in library)
 require("upstream swapNavButtons preference remains", "swapNavButtons && screenState" in library)

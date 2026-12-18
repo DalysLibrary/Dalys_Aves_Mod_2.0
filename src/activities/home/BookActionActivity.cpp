@@ -84,10 +84,12 @@ int BookActionActivity::logicalRow(int visual) const {
   if (hasAo3LibraryInfo) { if (visual == idx) return 1; idx++; } // Mark for Later
   if (hasAo3LibraryInfo) { if (visual == idx) return 6; idx++; } // Show AO3 Page QR
   if (hasAo3LibraryInfo && isInSeries) { if (visual == idx) return 7; idx++; } // Open AO3 Series
-  if (isEpub && !isAlreadyArchived && !isBookmarked) { if (visual == idx) return 2; idx++; } // Index Book
+  // Bookmarks and Repository members must retain the per-book reindex action.
+  // Single indexing resolves the existing owning index before writing.
+  if (isEpub && !isAlreadyArchived) { if (visual == idx) return 2; idx++; } // Index/Reindex Book
   if (hasAo3LibraryInfo && !isAlreadyArchived) { if (visual == idx) return 8; idx++; } // Bookmark / Remove Bookmark
   if (hasAo3LibraryInfo && !isAlreadyArchived) { if (visual == idx) return 9; idx++; } // Read index
-  if (hasAo3LibraryInfo && !isAlreadyArchived) { if (visual == idx) return 10; idx++; } // Read folder
+  if (hasAo3LibraryInfo && !isAlreadyArchived && !fromAo3Library) { if (visual == idx) return 10; idx++; } // Read folder
   if (hasAo3LibraryInfo && isAlreadyArchived) { if (visual == idx) return 3; idx++; } // Restore to AO3 Library
   if (visual == idx)     return 4;                               // Delete
   idx++;
@@ -110,10 +112,10 @@ int BookActionActivity::listCount() const {
   if (hasAo3LibraryInfo)    n++;  // Mark for Later (kept even when bookmarked)
   if (hasAo3LibraryInfo)    n++;  // Show AO3 Page QR
   if (hasAo3LibraryInfo && isInSeries) n++; // Open AO3 Series
-  if (isEpub && !isAlreadyArchived && !isBookmarked) n++;  // Index Book
+  if (isEpub && !isAlreadyArchived) n++;  // Index/Reindex Book (also bookmarked)
   if (hasAo3LibraryInfo && !isAlreadyArchived) n++;  // Bookmark / Remove Bookmark
   if (hasAo3LibraryInfo && !isAlreadyArchived) n++;  // Read index
-  if (hasAo3LibraryInfo && !isAlreadyArchived) n++;  // Read folder
+  if (hasAo3LibraryInfo && !isAlreadyArchived && !fromAo3Library) n++;  // Read folder
   if (hasAo3LibraryInfo && isAlreadyArchived) n++;  // Restore to AO3 Library
   return n;
 }
@@ -196,6 +198,15 @@ void BookActionActivity::onEnter() {
 //  UI Builders & Overrides
 // ---------------------------------------------------------------------------
 
+void BookActionActivity::drawChrome() {
+  UiListActivity::drawChrome();
+  if (!fromAo3Library) return;
+  const auto& metrics = UITheme::getInstance().getMetrics();
+  renderer.drawText(SMALL_FONT_ID, metrics.contentSidePadding,
+                    metrics.topPadding + metrics.headerHeight + 3,
+                    fileModified.c_str(), true, EpdFontFamily::REGULAR);
+}
+
 void BookActionActivity::drawFooter() {
   const auto labels = mappedInput.mapLabels(tr(STR_BACK), tr(STR_CONFIRM), tr(STR_DIR_UP), tr(STR_DIR_DOWN));
   GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
@@ -206,10 +217,25 @@ void BookActionActivity::buildScreen(UiScreen& uiScreen) {
 
   // FIX 1: Restore the standard distance from the header using metrics.verticalSpacing
   uiScreen.setContentMarginFromScreen(fui::Insets{
-      static_cast<int16_t>(metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing),
+      static_cast<int16_t>(metrics.topPadding + metrics.headerHeight + metrics.verticalSpacing +
+                           (fromAo3Library ? renderer.getLineHeight(SMALL_FONT_ID) : 0)),
       0,
       static_cast<int16_t>(metrics.buttonHintsHeight),
       0});
+
+  if (fromAo3Library && isEpub) {
+    const int lineHeight = renderer.getLineHeight(SMALL_FONT_ID);
+    const int pathHeight = 2 * lineHeight + metrics.verticalSpacing;
+    const fui::Rect pathBand = uiScreen.takeBottom(static_cast<int16_t>(pathHeight));
+    const auto pathLines = renderer.wrappedText(
+        SMALL_FONT_ID, filePath.c_str(),
+        pathBand.width - metrics.contentSidePadding * 2, 2);
+    for (size_t i = 0; i < pathLines.size(); ++i) {
+      renderer.drawText(SMALL_FONT_ID, pathBand.x + metrics.contentSidePadding,
+                        pathBand.y + 2 + static_cast<int>(i) * lineHeight,
+                        pathLines[i].c_str(), true, EpdFontFamily::REGULAR);
+    }
+  }
 
   fui::ListProps props;
 
@@ -232,7 +258,7 @@ void BookActionActivity::buildScreen(UiScreen& uiScreen) {
       case 8: rowTitles[i] = isBookmarked ? "Remove Bookmark" : "Bookmark Fic"; break;
       case 9: rowTitles[i] = isInRepositoryIndex ? "Remove from AO3 Repository" : "Move to AO3 Repository"; break;
       case 10: rowTitles[i] = "Move to Read Folder"; break;
-      case 11: rowTitles[i] = filePath + "\n" + fileModified; break;
+      case 11: rowTitles[i] = "Browse file location"; break;
     }
 
     if (logicalRow(i) == 1) {
@@ -245,7 +271,7 @@ void BookActionActivity::buildScreen(UiScreen& uiScreen) {
   }
 
     props.labelText = uiScreen.theme().smallText;
-  props.labelText.maxLines = 5;  // path and Modified may wrap on narrower screens
+  props.labelText.maxLines = 2;
   props.valueText = uiScreen.theme().smallText;
   props.items = rowItems;
   props.count = count;

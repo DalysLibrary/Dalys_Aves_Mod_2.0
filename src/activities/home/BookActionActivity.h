@@ -57,6 +57,7 @@ class BookActionActivity final : public UiListActivity {
   // --- Chrome & Footer Overrides ---
   const char* headerTitle() const override { return fileName.c_str(); }
   void drawFooter() override;
+  void drawChrome() override;
 
   private:
   void saveStatus();

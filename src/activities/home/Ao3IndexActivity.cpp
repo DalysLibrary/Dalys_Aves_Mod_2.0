@@ -47,6 +47,16 @@ namespace {
     return lower == "archive of our own" || lower.find("archiveofourown") != std::string::npos;
   }
 
+  // Keep both source and destination in an SD report; never invent a new filename.
+  void reportCollision(const char* category, const std::string& src, const std::string& dst) {
+    LOG_ERR("AO3I", "%s collision: %s -> %s", category, src.c_str(), dst.c_str());
+    HalFile report = Storage.open("/.crosspoint/ao3_collisions.log", O_WRONLY | O_CREAT | O_APPEND);
+    if (!report) return;
+    const std::string line = std::string(category) + "\t" + src + "\t" + dst + "\n";
+    report.write(reinterpret_cast<const uint8_t*>(line.data()), line.size());
+    report.close();
+  }
+
   // /AO3/Author/Book.epub -> /Skipped AO3/Author/Book.epub. Empty if src is not inside the AO3 folder.
   std::string moveToSkippedAo3(const std::string& src, const std::string& ao3Folder) {
     std::string root = ao3Folder;
@@ -56,23 +66,16 @@ namespace {
       return "";
     }
     const std::string rel = src.substr(root.size() + 1);
-    const std::string archiveRoot = "/Skipped AO3";
+    const std::string archiveRoot = "/AO3 Library Skipped";
     const size_t slash = rel.rfind('/');
     const std::string dstDir = (slash == std::string::npos) ? archiveRoot : archiveRoot + "/" + rel.substr(0, slash);
     Storage.mkdir(dstDir.c_str(), true);
 
     std::string dst = archiveRoot + "/" + rel;
+    if (!Storage.exists(dstDir.c_str())) return "";
     if (Storage.exists(dst.c_str())) {
-      const std::string filename = (slash == std::string::npos) ? rel : rel.substr(slash + 1);
-      const size_t dot = filename.rfind('.');
-      const std::string base = (dot == std::string::npos) ? filename : filename.substr(0, dot);
-      const std::string ext = (dot == std::string::npos) ? "" : filename.substr(dot);
-      const std::string dirPrefix = dstDir + "/";
-      int suffix = 2;
-      do {
-        dst = dirPrefix + base + " (" + std::to_string(suffix) + ")" + ext;
-        suffix++;
-      } while (Storage.exists(dst.c_str()) && suffix < 100);
+      reportCollision("SKIPPED", src, dst);
+      return "";
     }
     if (!Storage.rename(src.c_str(), dst.c_str())) return "";
 
@@ -233,6 +236,20 @@ void Ao3IndexActivity::onEnter() {
 // ---------------------------------------------------------------------------
 
 bool Ao3IndexActivity::handleBack() {
+  if (state == State::SINGLE_REPAIR_CONFIRM) {
+    app.clearTapFlash();
+    errorMessage = "Repair skipped; original EPUB unchanged.";
+    state = State::ERROR;
+    requestUpdate(true);
+    return true;
+  }
+  if (state == State::DIR_REPAIR_CONFIRM) {
+    app.clearTapFlash();
+    damagedBooks.clear();  // Skip does not move or repair damaged books.
+    state = State::DIR_COMPLETE;
+    requestUpdate(true);
+    return true;
+  }
   if (state == State::ERROR || state == State::DIR_DISCOVERY_CONFIRM || state == State::DIR_BATCH_COMPLETE) {
     app.clearTapFlash();
     finish();
@@ -251,6 +268,18 @@ bool Ao3IndexActivity::handleBack() {
 }
 
 bool Ao3IndexActivity::handleConfirm() {
+  if (state == State::SINGLE_REPAIR_CONFIRM) {
+    app.clearTapFlash();
+    state = State::SINGLE_REPAIR;
+    requestUpdate(true);
+    return true;
+  }
+  if (state == State::DIR_REPAIR_CONFIRM) {
+    app.clearTapFlash();
+    state = State::DIR_REPAIR;
+    requestUpdate(true);
+    return true;
+  }
   if (state == State::ERROR) {
     app.clearTapFlash();
     if (errorMessage == "Not enough memory. Please restart the device.") silentRestartToHint();
@@ -325,6 +354,10 @@ void Ao3IndexActivity::buildScreen(UiScreen& screen) {
     footerActions[count++] = {"Continue", ACTION_CONFIRM};
   }
 
+  if (state == State::DIR_REPAIR_CONFIRM || state == State::SINGLE_REPAIR_CONFIRM) {
+    footerActions[count++] = {"Skip", ACTION_BACK};
+    footerActions[count++] = {"Continue", ACTION_CONFIRM};
+  }
   if (count > 0) {
     screen.footer(footerActions, count);
   }
@@ -383,16 +416,8 @@ void Ao3IndexActivity::runHeapCheck() {
 void Ao3IndexActivity::loadSettings() {
   ao3Folder = "";
   excludedFolders.clear();
-  if (libraryMode_ == Ao3LibraryMode::REGULAR) {
-    for (const char* root : {"/Skipped AO3", "/01 To Redownload", "/02 Repaired"}) {
-      Storage.mkdir(root, true);  // create only, never remove existing files
-      excludedFolders.emplace_back(root);
-    }
-  }
-
-  if (libraryMode_ == Ao3LibraryMode::BOOKMARKS) {
-    ao3Folder = Ao3Paths::BOOKMARKS_FOLDER;
-  }
+  if (libraryMode_ == Ao3LibraryMode::BOOKMARKS) ao3Folder = Ao3Paths::BOOKMARKS_FOLDER;
+  if (libraryMode_ == Ao3LibraryMode::REPOSITORY) ao3Folder = Ao3Paths::REPOSITORY_FOLDER;
 
   const char* path = "/.crosspoint/ao3_settings.json";
   if (!Storage.exists(path)) return;
@@ -401,7 +426,7 @@ void Ao3IndexActivity::loadSettings() {
   JsonDocument doc;
   if (deserializeJson(doc, json)) return;
 
-  if (libraryMode_ != Ao3LibraryMode::BOOKMARKS) {
+  if (libraryMode_ == Ao3LibraryMode::REGULAR) {
     ao3Folder = doc["ao3Folder"] | "";
     JsonArray arr = doc["excludedFolders"];
     if (!arr.isNull()) {
@@ -412,6 +437,23 @@ void Ao3IndexActivity::loadSettings() {
   }
   batchSize = doc["batchSize"] | 10;
   if (batchSize != 10 && batchSize != 25 && batchSize != 50) batchSize = 10;
+}
+
+bool Ao3IndexActivity::ensureMaintenanceFolders() {
+  if (libraryMode_ != Ao3LibraryMode::REGULAR) return true;
+  std::string root = ao3Folder;
+  while (root.size() > 1 && root.back() == '/') root.pop_back();
+  if (root.empty() || root == "/") return false;
+  const std::string dirs[] = {"/AO3 Library Skipped", root + "/01 REDOWNLOAD",
+                              root + "/02 REPAIRED"};
+  for (const auto& dir : dirs) {
+    if (!Storage.exists(dir.c_str())) Storage.mkdir(dir.c_str(), true);
+    if (!Storage.exists(dir.c_str())) {
+      LOG_ERR("AO3I", "Failed to create maintenance folder %s", dir.c_str());
+      return false;
+    }
+  }
+  return true;
 }
 
 void Ao3IndexActivity::buildIndexedHashes() {
@@ -473,7 +515,17 @@ void Ao3IndexActivity::buildIndexedHashes() {
 }
 
 bool Ao3IndexActivity::isExcluded(const std::string& path) const {
-  if (libraryMode_ != Ao3LibraryMode::BOOKMARKS &&
+  auto under = [&path](const std::string& root) {
+    return !root.empty() && (strcasecmp(path.c_str(), root.c_str()) == 0 ||
+        (path.size() > root.size() && path[root.size()] == '/' &&
+         strncasecmp(path.c_str(), root.c_str(), root.size()) == 0));
+  };
+  std::string root = ao3Folder;
+  while (root.size() > 1 && root.back() == '/') root.pop_back();
+  if (under("/AO3 Library Skipped") || under("/Skipped AO3") ||
+      under(root + "/01 REDOWNLOAD") || under(root + "/02 REPAIRED") ||
+      under(root + "/Download again") || under(root + "/01 To Redownload")) return true;
+  if (libraryMode_ == Ao3LibraryMode::REGULAR &&
       (strcasecmp(path.c_str(), "/read") == 0 || strncasecmp(path.c_str(), "/read/", 6) == 0)) {
     return true;
   }
@@ -518,12 +570,27 @@ void Ao3IndexActivity::loop() {
     case State::SINGLE_SCRAPING:
       tickSingleScraping();
       break;
+    case State::SINGLE_REPAIR: {
+      if (salvageDamaged(targetPath)) state = State::SINGLE_COMPLETE;
+      else {
+        const std::string moved = moveToDownloadAgain(targetPath);
+        if (!moved.empty()) {
+          excludeDownloadAgain();
+          errorMessage = "Repair failed. Moved to 01 REDOWNLOAD.";
+        } else errorMessage = "Repair failed; original EPUB retained (check collision log).";
+        state = State::ERROR;
+      }
+      requestUpdate(true);
+      break;
+    }
 
     case State::DIR_LOAD_SETTINGS:
       loadSettings();
-      if (ao3Folder.empty()) {
+      if (ao3Folder.empty() || !ensureMaintenanceFolders()) {
         state = State::ERROR;
-        errorMessage = "No AO3 folder configured. Please configure your AO3 folder in Settings first.";
+        errorMessage = ao3Folder.empty()
+                           ? "No AO3 folder configured. Please configure your AO3 folder in Settings first."
+                           : "Unable to create AO3 maintenance folders.";
         requestUpdate(true);
       } else {
         state = State::DIR_DISCOVERY;
@@ -551,6 +618,12 @@ void Ao3IndexActivity::loop() {
 
 void Ao3IndexActivity::tickSingleSniffing() {
   if (ao3Folder.empty()) loadSettings();
+  if (!ensureMaintenanceFolders()) {
+    state = State::ERROR;
+    errorMessage = "Unable to create AO3 maintenance folders.";
+    requestUpdate(true);
+    return;
+  }
   {
     const uint32_t hash = static_cast<uint32_t>(std::hash<std::string>{}(targetPath));
     const char* target = targetIndexPath();
@@ -587,7 +660,7 @@ void Ao3IndexActivity::tickSingleSniffing() {
   } else if (!pub.empty() && libraryMode_ == Ao3LibraryMode::REGULAR &&
              !moveToSkippedAo3(targetPath, ao3Folder).empty()) {
     state = State::ERROR;
-    errorMessage = "Not an AO3 book. Moved to Skipped AO3.";
+    errorMessage = "Not an AO3 book. Moved to AO3 Library Skipped.";
   } else {
     state = State::ERROR;
     errorMessage = "Not an AO3 book (publisher: " + (pub.empty() ? "Unknown" : pub) + ")";
@@ -629,7 +702,9 @@ void Ao3IndexActivity::tickSingleScraping() {
     }
   }
   LOG_INF("AO3I", "single post minFree=%u ok=%d", (unsigned)ESP.getMinFreeHeap(), success);
-  if (success && !skippedByWorkId && tagStageReady_) {
+  if (success && !skippedByWorkId &&
+      Ao3Librarian::hasLiveHash(targetIndexPath(),
+          static_cast<uint32_t>(std::hash<std::string>{}(targetPath))) && tagStageReady_) {
     HalFile staged = Storage.open("/.crosspoint/ao3_tag_book.tmp", O_RDWR | O_AT_END);
     if (staged) Ao3TagTextSearch::finishBook(staged, true);
     Ao3TagTextSearch::commitPending();
@@ -643,23 +718,16 @@ void Ao3IndexActivity::tickSingleScraping() {
     return;
   }
   if (!loaded || !success) {
-    if (loaded && !looksLikeAo3 && libraryMode_ == Ao3LibraryMode::REGULAR &&
-        !moveToSkippedAo3(targetPath, ao3Folder).empty()) {
+    if (loaded && !looksLikeAo3 && libraryMode_ == Ao3LibraryMode::REGULAR) {
+      const bool moved = !moveToSkippedAo3(targetPath, ao3Folder).empty();
       state = State::ERROR;
-      errorMessage = "Not an AO3 book. Moved to Skipped AO3.";
+      errorMessage = moved ? "Not an AO3 book. Moved to AO3 Library Skipped."
+                           : "Not an AO3 book. Original retained (check collisions).";
       requestUpdate(true);
       return;
     }
-    if (libraryMode_ == Ao3LibraryMode::REGULAR && salvageDamaged(targetPath)) {
-      state = State::SINGLE_COMPLETE;
-      requestUpdate(true);
-      return;
-    }
-    if (libraryMode_ == Ao3LibraryMode::REGULAR &&
-        !moveToDownloadAgain(targetPath).empty()) {
-      excludeDownloadAgain();
-      state = State::ERROR;
-      errorMessage = "Could not repair. Moved to Download again.";
+    if (libraryMode_ == Ao3LibraryMode::REGULAR) {
+      state = State::SINGLE_REPAIR_CONFIRM;
       requestUpdate(true);
       return;
     }
@@ -883,8 +951,7 @@ void Ao3IndexActivity::startDirIndexing() {
 
   if (pendingBooks.empty()) {
     // No more unindexed books remain — all done.
-    state = State::DIR_COMPLETE;
-    requestUpdate(true);
+    finishDirectory();
     return;
   }
 
@@ -922,11 +989,16 @@ void Ao3IndexActivity::tickDirIndexing() {
       publisher = candidate.sniffPublisher(tagStageReady_ ? &tagBook : nullptr);
       if (tagStageReady_) tagBook.close();
     }
-    if (!publisher.empty() && !isAo3Publisher(publisher) &&
-        !moveToSkippedAo3(filePath, ao3Folder).empty()) {
+    if (!publisher.empty() && !isAo3Publisher(publisher)) {
+      const bool moved = !moveToSkippedAo3(filePath, ao3Folder).empty();
       Storage.remove("/.crosspoint/ao3_tag_book.tmp");
       tagStageReady_ = false;
-      movedSkipCount++;
+      if (moved) movedSkipCount++;
+      else {
+        failureCount++;
+        failedHashes.push_back(static_cast<uint32_t>(std::hash<std::string>{}(filePath)));
+        if (failedBooks.size() < 10) failedBooks.push_back("Skip collision: " + filePath);
+      }
       currentBookIndex++;
       requestUpdate(true);
       return;
@@ -971,16 +1043,22 @@ void Ao3IndexActivity::tickDirIndexing() {
   LOG_INF("AO3I", "post #%u maxAlloc=%u minFree=%u ok=%d", (unsigned)currentBookIndex,
           (unsigned)ESP.getMaxAllocHeap(), (unsigned)ESP.getMinFreeHeap(), indexedOk);
 
-  if (indexedOk && !skippedByWorkId && tagStageReady_) {
+  if (indexedOk && !skippedByWorkId &&
+      Ao3Librarian::hasLiveHash(targetIndexPath(),
+          static_cast<uint32_t>(std::hash<std::string>{}(filePath))) && tagStageReady_) {
     HalFile staged = Storage.open("/.crosspoint/ao3_tag_book.tmp", O_RDWR | O_AT_END);
     if (staged) Ao3TagTextSearch::finishBook(staged, true);
   } else {
     Storage.remove("/.crosspoint/ao3_tag_book.tmp");
   }
 
-  if (!indexedOk && loadedOk && !looksLikeAo3 && libraryMode_ == Ao3LibraryMode::REGULAR &&
-      !moveToSkippedAo3(filePath, ao3Folder).empty()) {
-    movedSkipCount++;
+  if (!indexedOk && loadedOk && !looksLikeAo3 && libraryMode_ == Ao3LibraryMode::REGULAR) {
+    if (!moveToSkippedAo3(filePath, ao3Folder).empty()) movedSkipCount++;
+    else {
+      failureCount++;
+      failedHashes.push_back(static_cast<uint32_t>(std::hash<std::string>{}(filePath)));
+      if (failedBooks.size() < 10) failedBooks.push_back("Skip collision: " + filePath);
+    }
   } else if (indexedOk && skippedByWorkId) {
     workIdSkipCount++;
     failedHashes.push_back(static_cast<uint32_t>(std::hash<std::string>{}(filePath)));
@@ -997,21 +1075,26 @@ void Ao3IndexActivity::tickDirIndexing() {
   requestUpdate(true);
 }
 
-void Ao3IndexActivity::finishIndexing(bool lastBatch) {
-  Ao3TagTextSearch::commitPending();
-  repairThenComplete = lastBatch;
-  if (libraryMode_ == Ao3LibraryMode::REGULAR && !damagedBooks.empty()) {
-    state = State::DIR_REPAIR;
-  } else {
-    state = lastBatch ? State::DIR_COMPLETE : State::DIR_BATCH_COMPLETE;
-  }
+void Ao3IndexActivity::finishDirectory() {
+  state = libraryMode_ == Ao3LibraryMode::REGULAR && !damagedBooks.empty()
+              ? State::DIR_REPAIR_CONFIRM : State::DIR_COMPLETE;
   requestUpdate(true);
+}
+
+void Ao3IndexActivity::finishIndexing(bool lastBatch) {
+  // All normal batches finish before any optional repair runs.
+  Ao3TagTextSearch::commitPending();
+  if (lastBatch) finishDirectory();
+  else {
+    state = State::DIR_BATCH_COMPLETE;
+    requestUpdate(true);
+  }
 }
 
 void Ao3IndexActivity::tickDirRepair() {
   if (damagedBooks.empty()) {
     Ao3TagTextSearch::commitPending();
-    state = repairThenComplete ? State::DIR_COMPLETE : State::DIR_BATCH_COMPLETE;
+    state = State::DIR_COMPLETE;
     requestUpdate(true);
     return;
   }
@@ -1053,24 +1136,20 @@ std::string Ao3IndexActivity::moveToDownloadAgain(const std::string& src) {
     return "";
   }
   const std::string rel = src.substr(root.size() + 1);
-  if (rel.compare(0, 15, "Download again/") == 0) return "";
-  const std::string archiveRoot = root + "/Download again";
+  if (rel.compare(0, 15, "Download again/") == 0 ||
+      rel.compare(0, 17, "01 To Redownload/") == 0 ||
+      rel.compare(0, 14, "01 REDOWNLOAD/") == 0) return "";
+  const std::string archiveRoot = root + "/01 REDOWNLOAD";
   const size_t slash = rel.rfind('/');
   const std::string dstDir = (slash == std::string::npos) ? archiveRoot : archiveRoot + "/" + rel.substr(0, slash);
   Storage.mkdir(dstDir.c_str(), true);
 
   std::string dst = archiveRoot + "/" + rel;
+  if (!Storage.exists(dstDir.c_str())) return "";
   if (Storage.exists(dst.c_str())) {
-    const std::string filename = (slash == std::string::npos) ? rel : rel.substr(slash + 1);
-    const size_t dot = filename.rfind('.');
-    const std::string base = (dot == std::string::npos) ? filename : filename.substr(0, dot);
-    const std::string ext = (dot == std::string::npos) ? "" : filename.substr(dot);
-    const std::string dirPrefix = dstDir + "/";
-    int suffix = 2;
-    do {
-      dst = dirPrefix + base + " (" + std::to_string(suffix) + ")" + ext;
-      suffix++;
-    } while (Storage.exists(dst.c_str()) && suffix < 100);
+    reportCollision("REDOWNLOAD", src, dst);
+    if (failedBooks.size() < 10) failedBooks.push_back("Collision: " + src + " -> " + dst);
+    return "";
   }
   if (!Storage.rename(src.c_str(), dst.c_str())) return "";
   const std::string oldCache =
@@ -1087,7 +1166,7 @@ void Ao3IndexActivity::excludeDownloadAgain() {
   std::string root = ao3Folder;
   while (root.size() > 1 && root.back() == '/') root.pop_back();
   if (root.empty() || root == "/") return;
-  const std::string excl = root + "/Download again";
+  const std::string excl = root + "/01 REDOWNLOAD";
   downloadExcluded = true;
   bool known = false;
   for (const auto& folder : excludedFolders) {
@@ -1202,6 +1281,19 @@ void Ao3IndexActivity::render(RenderLock&& lock) {
       renderer.drawCenteredText(SMALL_FONT_ID, centeredContentTop + 157, truncatedTitle.c_str(), true, EpdFontFamily::ITALIC);
     }
   }
+  else if (state == State::DIR_REPAIR_CONFIRM || state == State::SINGLE_REPAIR_CONFIRM) {
+    renderer.drawCenteredText(UI_10_FONT_ID, pageHeight / 2 - 38, "Repair damaged EPUBs?");
+    renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 - 10,
+                              "WARNING: Repair modifies the original EPUB.");
+    renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 12,
+                              "No untouched copy is saved.");
+    renderer.drawCenteredText(SMALL_FONT_ID, pageHeight / 2 + 34,
+                              "Skip leaves damaged EPUBs untouched.");
+    if (!mappedInput.hasTouch()) {
+      const auto labels = mappedInput.mapLabels("Skip", "Continue", "", "");
+      GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+    }
+  }
   else if (state == State::DIR_REPAIR) {
     renderer.drawCenteredText(UI_12_FONT_ID, pageHeight / 2 - 20, "Checking damaged books");
     std::string name = currentBookTitle;
@@ -1259,8 +1351,9 @@ void Ao3IndexActivity::render(RenderLock&& lock) {
 
     const int entryHeight = 40;
     const int startY = metrics.topPadding + metrics.headerHeight + 10;
+    const int bottomY = pageHeight - metrics.buttonHintsHeight;
 
-    for (size_t i = 0; i < failedBooks.size(); i++) {
+    for (size_t i = 0; i < failedBooks.size() && startY + (i + 1) * entryHeight <= bottomY; i++) {
         const std::string& fullPath = failedBooks[i];
 
         // Extract filename and directory from path

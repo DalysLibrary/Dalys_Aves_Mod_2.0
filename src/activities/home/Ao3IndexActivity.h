@@ -1,4 +1,5 @@
 #pragma once
+#include <functional>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -22,6 +23,8 @@ class Ao3IndexActivity final : public Activity, private UiAppHost {
     // Single mode states
     SINGLE_SNIFFING,
     SINGLE_SCRAPING,
+    SINGLE_REPAIR_CONFIRM,
+    SINGLE_REPAIR,
     SINGLE_COMPLETE,
 
     // Directory mode states
@@ -29,6 +32,7 @@ class Ao3IndexActivity final : public Activity, private UiAppHost {
     DIR_DISCOVERY,
     DIR_DISCOVERY_CONFIRM,
     DIR_INDEXING,
+    DIR_REPAIR_CONFIRM,
     DIR_REPAIR,
     DIR_BATCH_COMPLETE,
     DIR_COMPLETE,
@@ -69,7 +73,6 @@ class Ao3IndexActivity final : public Activity, private UiAppHost {
   size_t unindexedCount = 0;
   std::vector<std::string> failedBooks;
   std::vector<std::string> damagedBooks;
-  bool repairThenComplete = false;
   bool tagStageReady_ = false;
   bool downloadExcluded = false;
   std::vector<uint32_t> failedHashes;  // exclusion only, uncapped
@@ -84,6 +87,8 @@ class Ao3IndexActivity final : public Activity, private UiAppHost {
 
   const char* targetIndexPath() const {
     if (mode == Ao3IndexMode::SINGLE) {
+      const auto hash = static_cast<uint32_t>(std::hash<std::string>{}(targetPath));
+      if (const char* owner = Ao3Librarian::owningIndex(hash)) return owner;
       return Ao3Paths::indexPathFor(targetPath);
     }
     if (libraryMode_ == Ao3LibraryMode::BOOKMARKS) return Ao3Paths::BOOKMARKS_INDEX;
@@ -102,11 +107,13 @@ class Ao3IndexActivity final : public Activity, private UiAppHost {
   void tickDirIndexing();
   void tickDirRepair();
   void finishIndexing(bool lastBatch);
+  void finishDirectory();
   bool salvageDamaged(const std::string& path);
   std::string moveToDownloadAgain(const std::string& src);
   void excludeDownloadAgain();
 
   void loadSettings();
+  bool ensureMaintenanceFolders();
   void buildIndexedHashes();
   bool isExcluded(const std::string& path) const;
 

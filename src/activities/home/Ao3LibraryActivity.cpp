@@ -483,13 +483,6 @@ void Ao3LibraryActivity::loop() {
                   selectorIndex = 0;
                 }
                 cachedPage = -1;
-                if (actionRes->deletedInBrowser && mode_ != Ao3LibraryMode::REGULAR) {
-                  // Only after an AO3-launched physical deletion: return to Main.
-                  // Ordinary Browse Files, and inspecting without deleting,
-                  // retain their original navigation behavior.
-                  activityManager.goToAo3Library(0, Ao3LibraryMode::REGULAR);
-                  return;
-                }
               } else if (actionRes->indexingCompleted) {
                 rebuildViewEntries();
               } else {
@@ -524,17 +517,16 @@ void Ao3LibraryActivity::loop() {
       return;
     }
 
-    // Up/Down/Left/Right all cycle between the 2 entries
+    // The secondary panel keeps both recovery and selected-book reindexing.
+    // When its index is empty only recovery can be selected.
     auto cycleNext = [this] {
-      managePanelRowIndex = mode_ == Ao3LibraryMode::REGULAR
-                                ? (managePanelRowIndex + 1) % 2
-                                : 0;
+      const int availableRows = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty() ? 2 : 1;
+      managePanelRowIndex = (managePanelRowIndex + 1) % availableRows;
       requestUpdate(true);
     };
     auto cyclePrev = [this] {
-      managePanelRowIndex = mode_ == Ao3LibraryMode::REGULAR
-                                ? (managePanelRowIndex + 1) % 2
-                                : 0;
+      const int availableRows = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty() ? 2 : 1;
+      managePanelRowIndex = (managePanelRowIndex + availableRows - 1) % availableRows;
       requestUpdate(true);
     };
 
@@ -569,15 +561,31 @@ void Ao3LibraryActivity::loop() {
           executeManagePanel = true;
         } else if (ty >= firstRowY + 60 && ty <= firstRowY + 60 + 52) {
           managePanelRowIndex = 1;
-          executeManagePanel = mode_ == Ao3LibraryMode::REGULAR;
+          executeManagePanel = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty();
         }
       }
     }
 
     if (executeManagePanel) {
       if (managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR) {
-        // The secondary libraries do not scan a directory. Reindex one selected
-        // book via the native indexing path; never launch EPUB-change detection.
+        screenState = ScreenState::LIBRARY;
+        Ao3TagMergeStore::unload();
+        MARKED_FOR_LATER_STORE.clearEntries();
+        filterPanel.freeMemory();
+        viewEntries.clear();
+        viewEntries.shrink_to_fit();
+        cachedPage = -1;
+        indexState = IndexState::UNKNOWN;
+        auto handler = [this](const ActivityResult&) {
+          Ao3TagMergeStore::load();
+          MARKED_FOR_LATER_STORE.loadFromFile();
+          rebuildViewEntries();
+          requestUpdate(true);
+        };
+        startActivityForResult(std::make_unique<Ao3IndexActivity>(
+            renderer, mappedInput, Ao3IndexMode::DIRECTORY, "", false, false, mode_), handler);
+      } else if (managePanelRowIndex == 1 && mode_ != Ao3LibraryMode::REGULAR) {
+        // Recovery must not displace the original selected-book reindex action.
         screenState = ScreenState::LIBRARY;
         if (selectorIndex < viewEntries.size()) {
           std::string bookPath;
@@ -593,7 +601,7 @@ void Ao3LibraryActivity::loop() {
         }
         requestUpdate(true);
       } else if (managePanelRowIndex == 0) {
-        // "Index New Books" / "Reindex Bookmarks"
+        // Main library: Index New Books
         bool hasFolder = (mode_ == Ao3LibraryMode::BOOKMARKS);
         if (!hasFolder) {
           const char* settingsPath = "/.crosspoint/ao3_settings.json";
@@ -917,18 +925,21 @@ void Ao3LibraryActivity::renderManagePanel() {
 
   // Row definitions
   const char* rowLabels[2] = {
-      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" : "Reindex Selected Book",
-      "Settings"};
+      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" :
+          (mode_ == Ao3LibraryMode::BOOKMARKS ? "Recover Missing Bookmarks" : "Recover Missing Repository"),
+      mode_ == Ao3LibraryMode::REGULAR ? "Settings" : "Reindex Selected Book"};
   const char* rowDescs[2] = {
       mode_ == Ao3LibraryMode::REGULAR
           ? "Scan AO3 folder & find unindexed epubs"
-          : "Rebuild metadata for the selected book",
-      "Set AO3 folder & Filter mode"};
+          : "Index missing EPUBs in secondary folder",
+      mode_ == Ao3LibraryMode::REGULAR
+          ? "Set AO3 folder & Filter mode"
+          : "Refresh the selected book in this library"};
 
   const int firstRowY = panelY + 62;
   for (int i = 0; i < 2; i++) {
     const int rowY = firstRowY + i * (rowHeight + rowGap);
-    const bool enabled = i == 0 || mode_ == Ao3LibraryMode::REGULAR;
+    const bool enabled = i == 0 || mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty();
     const bool sel = enabled && managePanelRowIndex == i;
 
     if (sel) {

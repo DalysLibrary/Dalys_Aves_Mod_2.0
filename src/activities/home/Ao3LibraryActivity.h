@@ -70,7 +70,7 @@ class Ao3LibraryActivity final : public Activity {
   // Library settings / filter mode config
   FilterMode filterMode = FilterMode::AUTOMATIC;
   std::string ao3Folder;
-  int managePanelRowIndex = 0;  // 0=Index New Books, 1=AO3 Library Settings
+  int managePanelRowIndex = 0;  // Main: Index/Settings; secondary: Recover/Reindex Selected
 
   // Restored tracking variables
   size_t initialSelectorIndex_ = 0;
