@@ -225,14 +225,25 @@ void BookActionActivity::buildScreen(UiScreen& uiScreen) {
 
   if (fromAo3Library && isEpub) {
     const int lineHeight = renderer.getLineHeight(SMALL_FONT_ID);
-    const int pathHeight = 2 * lineHeight + metrics.verticalSpacing;
+    const int pathHeight = 2 * lineHeight + metrics.verticalSpacing + 8;
     const fui::Rect pathBand = uiScreen.takeBottom(static_cast<int16_t>(pathHeight));
+    const fui::Rect pathButton{
+        static_cast<int16_t>(pathBand.x + metrics.contentSidePadding),
+        static_cast<int16_t>(pathBand.y + 2),
+        static_cast<int16_t>(pathBand.width - 2 * metrics.contentSidePadding),
+        static_cast<int16_t>(pathBand.height - 4)};
+    // The bottom path display and the existing Browse row share one action.
+    // The last logical row is always Browse file location in AO3 FULL mode.
+    uiScreen.frame().hit(pathButton, ACTION_ROW, static_cast<int16_t>(listCount() - 1), fui::InputTouch);
+    if (nav.selected == listCount() - 1) {
+      uiScreen.target().fill(pathButton, fui::Paint::dither(fui::Color::LightGray), 6);
+    }
+    uiScreen.target().stroke(pathButton, fui::Paint::solid(fui::Color::Black), 1, 6);
     const auto pathLines = renderer.wrappedText(
-        SMALL_FONT_ID, filePath.c_str(),
-        pathBand.width - metrics.contentSidePadding * 2, 2);
+        SMALL_FONT_ID, filePath.c_str(), pathButton.width - 16, 2);
     for (size_t i = 0; i < pathLines.size(); ++i) {
-      renderer.drawText(SMALL_FONT_ID, pathBand.x + metrics.contentSidePadding,
-                        pathBand.y + 2 + static_cast<int>(i) * lineHeight,
+      renderer.drawText(SMALL_FONT_ID, pathButton.x + 8,
+                        pathButton.y + 4 + static_cast<int>(i) * lineHeight,
                         pathLines[i].c_str(), true, EpdFontFamily::REGULAR);
     }
   }

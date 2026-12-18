@@ -517,15 +517,14 @@ void Ao3LibraryActivity::loop() {
       return;
     }
 
-    // The secondary panel keeps both recovery and selected-book reindexing.
-    // When its index is empty only recovery can be selected.
+    // Main has two management actions; secondary libraries only have recovery.
     auto cycleNext = [this] {
-      const int availableRows = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty() ? 2 : 1;
+      const int availableRows = mode_ == Ao3LibraryMode::REGULAR ? 2 : 1;
       managePanelRowIndex = (managePanelRowIndex + 1) % availableRows;
       requestUpdate(true);
     };
     auto cyclePrev = [this] {
-      const int availableRows = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty() ? 2 : 1;
+      const int availableRows = mode_ == Ao3LibraryMode::REGULAR ? 2 : 1;
       managePanelRowIndex = (managePanelRowIndex + availableRows - 1) % availableRows;
       requestUpdate(true);
     };
@@ -546,7 +545,7 @@ void Ao3LibraryActivity::loop() {
     int tx = 0, ty = 0;
     if (mappedInput.wasScreenTapped(tx, ty)) {
       const auto& metrics = UITheme::getInstance().getMetrics();
-      const int panelH = 216;
+      const int panelH = mode_ == Ao3LibraryMode::REGULAR ? 216 : 156;
       const int panelY = renderer.getScreenHeight() - panelH - metrics.buttonHintsHeight;
 
       if (ty < panelY) {
@@ -559,9 +558,10 @@ void Ao3LibraryActivity::loop() {
         if (ty >= firstRowY && ty <= firstRowY + 52) {
           managePanelRowIndex = 0;
           executeManagePanel = true;
-        } else if (ty >= firstRowY + 60 && ty <= firstRowY + 60 + 52) {
+        } else if (mode_ == Ao3LibraryMode::REGULAR &&
+                   ty >= firstRowY + 60 && ty <= firstRowY + 60 + 52) {
           managePanelRowIndex = 1;
-          executeManagePanel = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty();
+          executeManagePanel = true;
         }
       }
     }
@@ -584,22 +584,6 @@ void Ao3LibraryActivity::loop() {
         };
         startActivityForResult(std::make_unique<Ao3IndexActivity>(
             renderer, mappedInput, Ao3IndexMode::DIRECTORY, "", false, false, mode_), handler);
-      } else if (managePanelRowIndex == 1 && mode_ != Ao3LibraryMode::REGULAR) {
-        // Recovery must not displace the original selected-book reindex action.
-        screenState = ScreenState::LIBRARY;
-        if (selectorIndex < viewEntries.size()) {
-          std::string bookPath;
-          if (Ao3Librarian::readPathForHash(viewEntries[selectorIndex].cacheHash, bookPath)) {
-            auto handler = [this](const ActivityResult&) {
-              rebuildViewEntries();
-              requestUpdate(true);
-            };
-            startActivityForResult(std::make_unique<Ao3IndexActivity>(
-                renderer, mappedInput, Ao3IndexMode::SINGLE, bookPath,
-                false, false, mode_), handler);
-          }
-        }
-        requestUpdate(true);
       } else if (managePanelRowIndex == 0) {
         // Main library: Index New Books
         bool hasFolder = (mode_ == Ao3LibraryMode::BOOKMARKS);
@@ -901,8 +885,8 @@ void Ao3LibraryActivity::renderManagePanel() {
   const int screenHeight = renderer.getScreenHeight();
   const auto& metrics = UITheme::getInstance().getMetrics();
 
-  // Panel dimensions: 216px tall, anchored to bottom above the hints bar
-  const int panelH = 216;
+  // Keep the two-row Main panel unchanged; shorten the one-row secondary panels.
+  const int panelH = mode_ == Ao3LibraryMode::REGULAR ? 216 : 156;
   const int panelY = screenHeight - panelH - metrics.buttonHintsHeight;
   const int margin = 20;
   const int rowHeight = 52;
@@ -927,19 +911,18 @@ void Ao3LibraryActivity::renderManagePanel() {
   const char* rowLabels[2] = {
       mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" :
           (mode_ == Ao3LibraryMode::BOOKMARKS ? "Recover Missing Bookmarks" : "Recover Missing Repository"),
-      mode_ == Ao3LibraryMode::REGULAR ? "Settings" : "Reindex Selected Book"};
+      "Settings"};
   const char* rowDescs[2] = {
       mode_ == Ao3LibraryMode::REGULAR
           ? "Scan AO3 folder & find unindexed epubs"
           : "Index missing EPUBs in secondary folder",
-      mode_ == Ao3LibraryMode::REGULAR
-          ? "Set AO3 folder & Filter mode"
-          : "Refresh the selected book in this library"};
+      "Set AO3 folder & Filter mode"};
 
   const int firstRowY = panelY + 62;
-  for (int i = 0; i < 2; i++) {
+  const int rowCount = mode_ == Ao3LibraryMode::REGULAR ? 2 : 1;
+  for (int i = 0; i < rowCount; i++) {
     const int rowY = firstRowY + i * (rowHeight + rowGap);
-    const bool enabled = i == 0 || mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty();
+    const bool enabled = true;
     const bool sel = enabled && managePanelRowIndex == i;
 
     if (sel) {
