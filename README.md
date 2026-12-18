@@ -1,33 +1,31 @@
-# AvesO3 — indexing + AO3 physical file access (replacement package)
+# AvesO3 — GitHub replacement source package (17 December 2026)
 
-Source of truth: supplied `Dalys_Aves_Mod_2.0-DalysLibrary-merge-with-2.0 (3).txt` (a ZIP archive renamed to TXT).
-This is ONE consolidated source overlay. DO NOT apply earlier indexing ZIPs first.
+This is a collection of **complete replacement source files**, not a Git patch and not firmware to flash. The paths inside `replacement_files/` correspond to the existing directories in the supplied AvesO3 repository. The package is based on the exact uploaded `Dalys_Aves_Mod_2.0-DalysLibrary-merge-with-2.0-indexing-changes.txt` archive plus the uploaded `AVESO3-pinned-SDK-corrections-SOURCE-NOT-FLASH-READY.txt` corrections, with two focused single-book reindex corrections. The original firmware archive is not changed in your OneDrive or GitHub.
 
-## Apply to GitHub
+## Before using the files
 
-1. Back up your GitHub branch and current firmware source. Extract `replacement_files/` into the root of that EXACT version of the repository, preserving paths and overwriting only the 12 listed source files. Copy `scripts/validate_indexing_folder.py` to `scripts/`.
-2. Do not delete other files and do not overwrite unrelated files from a different fork.
-3. Execute `python3 scripts/validate_ao3_customization.py` and `python3 scripts/validate_indexing_folder.py`.
-4. Compile every firmware target in your release-candidate matrix using the existing GitHub workflows. This ZIP is SOURCE ONLY, not flash-ready firmware.
-5. Hardware-test on EEGO Read A4 or Xteink X4 Pro (all relevant navigation types) before release.
+Back up the GitHub branch and SD card. Upload the contents of `replacement_files/` to **matching repository paths** on a new GitHub branch, preserving each full filename and folder. Replace only the files included here. Do not upload `replacement_files` as an extra folder inside the repository. Do not apply an earlier corrections ZIP or patch on top of these files. Do not replace the `freeink-sdk` submodule; it is deliberately not included. Run your normal firmware builds and test on an actual device before merging into your release branch.
 
-## Features
+**Status: source candidate only.** The source-specific assertions passed, including a native host-compiled check of the book menu's 256 flag combinations. PlatformIO firmware compilation, SDK-dependent linking, every target's build, and device/UI tests were not possible in this environment. The package is suitable for a **trial branch upload for GitHub Actions validation**, not yet certified safe to merge into a live release or flash. Source assertions are not proof of device behavior.
 
-* AO3 Main/Bookmarks/Repository long-press book action has a final selectable small-font row: actual physical EPUB path followed by `Modified: YYYY-MM-DD HH:MM`. It uses the FAT filesystem date/time and says `unavailable` if missing. The path opens standard Browse Files with that book initially selected. The ordinary Browse Files interface is not redesigned.
-* Existing browser deletion/tombstoning remains. Successful deletion of the book that launched Browse Files returns to the library, and returns to Main if the originating AO3 view was Bookmarks or Repository. Non-deletion Back returns to the same book menu. Ordinary Browse Files retains previous behavior.
-* When indexing an EPUB, the existing publisher OPF sniff pass streams ALL dc:subject text, without constructing a RAM tag list. On successful indexing, one hash+two-tab TSV row goes to SD staging; a 10/25/50-book batch finishes with a single streaming replacement of `ao3_tag_text.tsv`, not 10/25/50 individual rewrites. Manual reindex commits immediately. The TSV search method and existing binary index format are unchanged.
-* Staged TSV replacement uses `.tmp` and the existing `Storage.replaceFile` method. Pending records are retried on next indexing startup; latest complete entry for each hash wins. Incomplete trailing pending rows are discarded on commit (not library data). Existing third-party PC TSV rows are preserved except updated book hashes.
-* Non-destructively creates `/Skipped AO3`, `/01 To Redownload`, `/02 Repaired` at Main indexing settings load and excludes those roots and contents. The baseline already uses `/Skipped AO3` and `<configured AO3 folder>/Download again` for existing recovery operations; that behavior is intentionally retained. Creation of the additional folders does NOT move existing files or change repair logic.
+## Changes users will see
 
-## Important scope limits and caveats
+- A book's long-press menu in Main AO3, Bookmarks, or Repository preserves **Reindex Book**, including already-bookmarked EPUBs. A second path, **Reindex Selected Book**, remains in the management panel for Bookmarks and Repository when a book is selected. Neither action is replaced by recovery.
+- The same secondary management panel also offers **Recover Missing Bookmarks** or **Recover Missing Repository**. Recovery scans the corresponding physical `/read/AO3 Bookmarks` or `/read/AO3 Repository` folder; it adds books missing from the selected index without intentionally deleting healthy index entries. Recovery does **not** infer lost membership from EPUBs left in the original AO3 folder. If you previously used index-only Bookmark/Repository transfers and lost their index, those memberships may not be recoverable through this command.
+- The single existing **Move EPUBs on Bookmark/Archive** option is OFF by default. OFF changes only index membership; ON optionally moves EPUBs to the established `/read/` folders. Ordinary `Move to Read Folder` stays available outside AO3 library menus. The separate reorganisation of older secondary EPUBs has **not** been added.
+- Main indexing creates `/AO3 Library Skipped/` at SD root and `01 REDOWNLOAD/` and `02 REPAIRED/` inside your configured AO3 folder, while excluding those locations and the previous maintenance locations from new scans. Moved problematic files retain their author/subfolder paths. Existing maintenance files are not automatically deleted or migrated. `02 REPAIRED` is reserved for original files saved by external repair tools; the reader's lightweight repair does not save an original copy.
+- After normal indexing batches, the reader can offer an optional repair attempt for damaged EPUBs. **Continue** permits modification of the original EPUB without a saved untouched backup; **Skip** leaves it alone. If repair fails, it can move the EPUB into `01 REDOWNLOAD`. Existing filenames are not overwritten: collisions are logged, and both original and destination are left intact.
+- AO3 long-press menus display the physical EPUB path in a small footer and the modified date beneath the title. **Browse file location** opens that EPUB in the normal file browser. Deleting the selected file from that AO3-launched browser returns to the originating library (Main, Bookmarks or Repository); normal Browse Files navigation is unchanged.
+- The existing Additional Tags TSV streaming behavior and compact binary index format are intended to remain unchanged. Work ID duplicate prevention, existing reading status, and stored progress use the existing code paths; they still require real-device verification.
 
-* The changes are applied to the provided exact firmware archive and passed static checks. Full PlatformIO compilation was not possible in this environment: the `freeink-sdk` submodule is empty in the supplied archive, and PlatformIO is not installed. Device interaction/performance benchmarks remain unverified.
-* GitHub source was not modified directly; the overlay is ready to copy into a separate GitHub branch. The user-supplied archive remains the baseline, not the remote default branch.
-* FAT modified time is the filesystem's stored timestamp; device timezone settings may not match the origin PC timezone.
-* No historical sidecar backups, deletion of obsolete user files, or expanded repair processing has been added. The detailed repair work remains Windows-side only.
-* The additional maintenance roots have the historical requested names; the baseline's existing `Download again` and archive operations remain unchanged to avoid damaging paths.
-* Since the SDK submodule was not included, the small-font list wrapping and selected-file highlighting must be verified on actual hardware. This is a source candidate, not a successful firmware build.
+## Known limitations
 
-## Verification included
+- Recovery from the secondary `/read/` directory cannot reconstruct which EPUBs belonged to Bookmarks or Repository if their files never moved out of the Main AO3 directory and the secondary index is lost.
+- Repair is basic ZIP-header repair, not general EPUB conversion or deep repair. The device can modify the original file; maintain an SD backup before using it.
+- An occupied redownload or skipped-book path means no overwrite and no automatic renamed copy. Examine the on-device failure report and `/.crosspoint/ao3_collisions.log`.
+- Firmware compilation and physical-device tests remain outstanding; touch and hardware-button navigation, different orientations, full/corrupt indexes and SD card interruption cases need checking before release.
+- No Windows converter/indexer, plugin functionality, SDK edits, or mass movement of already-bookmarked/repository EPUBs is included.
 
-`validation/static-checks.txt` contains both validator outputs. `changes.patch` is a unified diff against the exact uploaded ZIP, and `manifest.sha256` lists hashes of all delivered source files. Only replace files under `replacement_files/`; the patch is optional for review.
+## Included files and verification
+
+`replacement_files/` contains full GitHub-relative `.cpp`, `.h`, `.py` and updated documentation files. `verification/` contains actual static validation outputs, the menu-logic host test result, a SHA-256 file manifest, and the implementation/validation checklist. Do not copy the verification folder into the firmware repository. See `TECHNICAL_CHANGELOG.md` for file-level details.

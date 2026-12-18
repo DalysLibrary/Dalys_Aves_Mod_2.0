@@ -1,0 +1,1053 @@
+#include "Ao3LibraryActivity.h"
+
+#include <ArduinoJson.h>
+#include <Epub.h>
+#include <FsHelpers.h>
+#include <HalDisplay.h>
+#include <HalStorage.h>
+#include <I18n.h>
+#include <Serialization.h>
+#include <algorithm>
+#include <cstring>
+#include <new>
+
+#include "../../Ao3Librarian.h"
+#include "../../Ao3SavedSearchStore.h"
+#include "../../Ao3Search.h"
+#include "../../Ao3TagMergeStore.h"
+#include "../../CrossPointState.h"
+#include "../../MappedInputManager.h"
+#include "../../RecentBooksStore.h"
+#include "../../components/HeaderBackTapTarget.h"
+#include "../../components/UITheme.h"
+#include "../../components/icons/headerIcons.h"
+#include "../../fontIds.h"
+#include "../util/KeyboardEntryActivity.h"
+#include "Ao3IndexActivity.h"
+#include "Ao3LibrarySettingsActivity.h"
+#include "Ao3MarkedForLaterStore.h"
+#include "BookActionActivity.h"
+// Silent restart to Dashboard or AO3 Library, depending on the hint set by the activity that
+// called silentRestartToHint()
+#include "SilentRestart.h"
+
+namespace {
+// Distance above the screen bottom for the bottom-right arrow when there is no
+// button-hint bar (touch builds report buttonHintsHeight == 0).
+constexpr int kBottomArrowRaise = 28;
+
+// Baseline the bottom arrow is positioned from: the hint-bar top when a bar
+// exists, otherwise raised so the arrow stays on screen.
+inline int bottomArrowBaseY(const int screenHeight, const int hintsHeight) {
+  return screenHeight - hintsHeight - (hintsHeight > 0 ? 0 : kBottomArrowRaise);
+}
+}  // namespace
+
+// ---------------------------------------------------------------------------
+//  onEnter
+// ---------------------------------------------------------------------------
+
+// Initialize static member to false on startup
+bool Ao3LibraryActivity::pendingTransferScan = false;
+
+void Ao3LibraryActivity::onEnter() {
+  buttonNavigator.setMappedInputManager(mappedInput);
+  indexState = IndexState::UNKNOWN;
+  screenState = ScreenState::LIBRARY;
+  selectorIndex = initialSelectorIndex_;  // restore position when returning from reader
+
+  // If the user arrived here by holding BACK in the reader,
+  // the button is still physically pressed. We must ignore the subsequent release.
+  skipNextBackRelease = mappedInput.isPressed(MappedInputManager::Button::Back);
+  autoIndexLaunched_ = false;
+
+  // The pending-scan flag belongs to the main library; bookmark mode must not consume it.
+  if (mode_ == Ao3LibraryMode::REGULAR && Storage.exists("/.crosspoint/pending_ao3_scan")) {
+    Storage.remove("/.crosspoint/pending_ao3_scan");
+    pendingTransferScan = true;
+  }
+
+  loadFilterMode();
+  Ao3TagMergeStore::load();
+  Ao3SavedSearchStore::load();
+  filterPanel.loadState();
+  MARKED_FOR_LATER_STORE.loadFromFile();
+  requestUpdate();
+}
+
+void Ao3LibraryActivity::loadFilterMode() {
+  filterMode = FilterMode::AUTOMATIC;
+  ao3Folder = "";
+  swapNavButtons = false;
+  autoIndexOnOpen_ = false;
+
+  const char* path = "/.crosspoint/ao3_settings.json";
+  if (Storage.exists(path)) {
+    String json = Storage.readFile(path);
+    if (!json.isEmpty()) {
+      JsonDocument doc;
+      if (!deserializeJson(doc, json)) {
+        ao3Folder = doc["ao3Folder"] | "";
+        uint8_t fm = doc["filterMode"] | 0;
+        filterMode = (fm == 1) ? FilterMode::FOLDER_TREE : FilterMode::AUTOMATIC;
+        swapNavButtons = doc["swapNavButtons"] | false;
+        autoIndexOnOpen_ = doc["autoIndexOnOpen"] | false;
+      }
+    }
+  }
+
+  // Bookmark mode: Folder-Tree filtering is rooted at the bookmarks folder, and the
+  // main-library auto-index is off.
+  if (mode_ == Ao3LibraryMode::BOOKMARKS) {
+    ao3Folder = Ao3Paths::BOOKMARKS_FOLDER;
+    autoIndexOnOpen_ = false;
+  }
+
+  filterPanel.configure(filterMode, ao3Folder);
+}
+
+void Ao3LibraryActivity::onExit() {
+  Activity::onExit();
+  Ao3TagMergeStore::unload();
+  Ao3SavedSearchStore::unload();
+  MARKED_FOR_LATER_STORE.clearEntries();
+  g_silentReturnHint = {};
+}
+
+// ---------------------------------------------------------------------------
+//  loadViewEntries — delegates to rebuildViewEntries
+// ---------------------------------------------------------------------------
+
+void Ao3LibraryActivity::loadViewEntries() {
+  if (indexState != IndexState::UNKNOWN) return;
+  rebuildViewEntries();
+}
+
+// ---------------------------------------------------------------------------
+//  getBookStatus — reads the 7 or 11 byte progress.bin for the given cache hash
+// ---------------------------------------------------------------------------
+
+BookStatus Ao3LibraryActivity::getBookStatus(uint32_t cacheHash) {
+  std::string cachePath = "/.crosspoint/epub_" + std::to_string(cacheHash) + "/progress.bin";
+  HalFile f;
+  if (Storage.openFileForRead("AO3L", cachePath, f)) {
+    uint8_t data[11];
+    int dataSize = f.read(data, sizeof(data));
+    f.close();
+    if (dataSize == 7) return static_cast<BookStatus>(data[6]);
+    if (dataSize == 11) return static_cast<BookStatus>(data[10]);
+  }
+  return BookStatus::START;
+}
+
+// ---------------------------------------------------------------------------
+//  loadPageCache — pulls full Ao3LibraryMetadata for the visible 3 entries
+// ---------------------------------------------------------------------------
+
+void Ao3LibraryActivity::loadPageCache(int page) {
+  const int startIdx = page * 3;
+  const int endIdx = std::min(startIdx + 3, static_cast<int>(viewEntries.size()));
+
+  // Zero all slots first
+  for (int i = 0; i < 3; i++) {
+    new (&pageCache[i]) Ao3LibraryMetadata();
+    pageCacheStatus[i] = BookStatus::START;
+    pageCacheMarkedPosition[i] = -1;
+  }
+
+  for (int i = startIdx; i < endIdx; i++) {
+    const int slot = i - startIdx;
+    std::string infoPath =
+        "/.crosspoint/epub_" + std::to_string(viewEntries[i].cacheHash) + "/ao3_library_info";
+    HalFile f;
+    if (Storage.openFileForRead("AO3L", infoPath, f)) {
+      f.read((uint8_t*)&pageCache[slot], sizeof(Ao3LibraryMetadata));
+      f.close();
+    }
+    pageCacheStatus[slot] = getBookStatus(viewEntries[i].cacheHash);
+    pageCacheMarkedPosition[slot] = MARKED_FOR_LATER_STORE.getQueuePosition(pageCache[slot].filepath);
+  }
+
+  cachedPage = page;
+
+  // Pre-compute wrapped summary lines — zero CPU work in render()
+  const int textWidth = renderer.getScreenWidth() - 40;
+  for (int i = 0; i < 3; i++) {
+    wrappedSummary[i].clear();
+    if (pageCache[i].summary[0] != 0) {
+      for (int j = 0; pageCache[i].summary[j] != '\0'; j++) {
+        if (pageCache[i].summary[j] == '\n' || pageCache[i].summary[j] == '\r') {
+          pageCache[i].summary[j] = ' ';
+        }
+      }
+      wrappedSummary[i] = renderer.wrappedText(SMALL_FONT_ID, pageCache[i].summary, textWidth, 3);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  loop
+// ---------------------------------------------------------------------------
+
+void Ao3LibraryActivity::loop() {
+  // Still loading — loadViewEntries() will flip indexState on first call
+  if (indexState == IndexState::UNKNOWN) {
+    if (mode_ == Ao3LibraryMode::REGULAR && autoIndexOnOpen_ && !autoIndexLaunched_ &&
+        !ao3Folder.empty()) {
+      bool full = false;
+      {
+        HalFile f;
+        if (Storage.openFileForRead("AO3L", "/.crosspoint/ao3_library_index.bin", f)) {
+          char magic[4];
+          uint8_t version;
+          uint16_t recordCount;
+          if (f.read(magic, 4) == 4 && f.read(&version, 1) == 1 &&
+              f.read((uint8_t*)&recordCount, 2) == 2 && memcmp(magic, "AO3X", 4) == 0) {
+            f.seek(12);  // skip rest of header
+            uint16_t liveCount = 0;
+            CompactIndexRecord rec;
+            for (uint16_t i = 0; i < recordCount; i++) {
+              if (f.read((uint8_t*)&rec, sizeof(rec)) != sizeof(rec)) break;
+              if (!(rec.flags & 0x01)) liveCount++;
+            }
+            full = (liveCount >= MAX_LIBRARY_BOOKS);
+          }
+          f.close();
+        }
+      }
+      if (pendingTransferScan && !full) {
+        pendingTransferScan = false;  // Reset the flag so it won't scan again until a new book is added
+        autoIndexLaunched_ = true;
+        LOG_INF("AO3L", "pre-free  maxAlloc=%u free=%u n=%u", (unsigned)ESP.getMaxAllocHeap(),
+                (unsigned)ESP.getFreeHeap(), (unsigned)viewEntries.size());
+        Ao3TagMergeStore::unload();
+        MARKED_FOR_LATER_STORE.clearEntries();
+        filterPanel.freeMemory();
+        viewEntries.clear();
+        viewEntries.shrink_to_fit();
+        LOG_INF("AO3L", "post-free maxAlloc=%u free=%u", (unsigned)ESP.getMaxAllocHeap(),
+                (unsigned)ESP.getFreeHeap());
+        auto handler = [this](const ActivityResult&) {
+          g_silentReturnHint = {};
+          Ao3TagMergeStore::load();
+          MARKED_FOR_LATER_STORE.loadFromFile();
+          indexState = IndexState::UNKNOWN;
+          rebuildViewEntries();
+          requestUpdate();
+        };
+
+        // Pass autoFinishIfEmpty = true, headless = true
+        g_silentReturnHint = {SILENT_TARGET_AO3_LIBRARY, static_cast<uint8_t>(mode_),
+                              static_cast<int16_t>(selectorIndex)};
+        startActivityForResult(std::make_unique<Ao3IndexActivity>(
+                                   renderer, mappedInput, Ao3IndexMode::DIRECTORY, "", true, true),
+                               handler);
+        return;
+      }
+    }
+    loadViewEntries();
+    requestUpdate();
+    return;
+  }
+
+  // --- STATE: FILTER PANEL / PICKERS ---
+  if (filterPanel.isOpen()) {
+    const auto outcome = filterPanel.loop();
+    if (outcome == Ao3FilterPanel::LoopOutcome::OPEN_KEYBOARD) {
+      static constexpr const char* kSearchTitles[4] = {
+          "Search All", "Search Title", "Search Author", "Search Series"};
+      const int scope = filterPanel.pendingSearchScope();
+      const char* kbTitle =
+          (scope >= 0 && scope < 4) ? kSearchTitles[scope] : "Search";
+      auto kb = std::make_unique<KeyboardEntryActivity>(
+          renderer, mappedInput, kbTitle, filterPanel.pendingQuery(),
+          sizeof(SortFilterState::query) - 1);
+      startActivityForResult(std::move(kb), [this, scope](const ActivityResult& res) {
+        if (!res.isCancelled) {
+          if (const auto* kbRes = std::get_if<KeyboardResult>(&res.data)) {
+            filterPanel.applySearchInput(kbRes->text, scope);
+          }
+        }
+        filterPanel.focusBar();
+        requestUpdate(true);
+      });
+    } else if (outcome == Ao3FilterPanel::LoopOutcome::FILTER_CHANGED) {
+      indexState = IndexState::UNKNOWN;
+      rebuildViewEntries();
+      selectorIndex = 0;
+      cachedPage = -1;
+      requestUpdate(true);
+    } else if (outcome == Ao3FilterPanel::LoopOutcome::SORT_CHANGED) {
+      filterPanel.sortEntries(viewEntries);
+      selectorIndex = 0;
+      cachedPage = -1;
+      requestUpdate(true);
+    }
+    return;
+  }
+
+  // --- STATE: LIBRARY ---
+  if (screenState == ScreenState::LIBRARY) {
+    if (!swapNavButtons) {
+      // Default: side buttons open panels, front left/right scroll
+      if (mappedInput.wasReleased(MappedInputManager::Button::Up) &&
+          mappedInput.getHeldTime() < 500) {
+        screenState = ScreenState::MANAGE_PANEL;
+        managePanelRowIndex = 0;
+        requestUpdate(true);
+        return;
+      }
+      if (mappedInput.wasReleased(MappedInputManager::Button::Down) &&
+          mappedInput.getHeldTime() < 500) {
+        filterPanel.open();
+        requestUpdate(true);
+        return;
+      }
+      const int total = static_cast<int>(viewEntries.size());
+      if (total > 0) {
+        buttonNavigator.onPress({MappedInputManager::Button::Right}, [this, total] {
+          selectorIndex = (selectorIndex + 1) % total;
+          requestUpdate();
+        });
+        buttonNavigator.onPress({MappedInputManager::Button::Left}, [this, total] {
+          selectorIndex = (selectorIndex + total - 1) % total;
+          requestUpdate();
+        });
+        buttonNavigator.onContinuous({MappedInputManager::Button::Right}, [this, total] {
+          selectorIndex = ButtonNavigator::nextPageIndex(selectorIndex, total, 3);
+          requestUpdate();
+        });
+        buttonNavigator.onContinuous({MappedInputManager::Button::Left}, [this, total] {
+          selectorIndex = ButtonNavigator::previousPageIndex(selectorIndex, total, 3);
+          requestUpdate();
+        });
+        // Page skip on hold for panel buttons
+        buttonNavigator.onContinuous({MappedInputManager::Button::Down}, [this, total] {
+          selectorIndex = ButtonNavigator::nextPageIndex(selectorIndex, total, 3);
+          requestUpdate();
+        });
+        buttonNavigator.onContinuous({MappedInputManager::Button::Up}, [this, total] {
+          selectorIndex = ButtonNavigator::previousPageIndex(selectorIndex, total, 3);
+          requestUpdate();
+        });
+      }
+    } else {
+      // Swapped: front left/right open panels, side buttons scroll
+      if (mappedInput.wasReleased(MappedInputManager::Button::Right) &&
+          mappedInput.getHeldTime() < 500) {
+        filterPanel.open();
+        requestUpdate(true);
+        return;
+      }
+      if (mappedInput.wasReleased(MappedInputManager::Button::Left) &&
+          mappedInput.getHeldTime() < 500) {
+        screenState = ScreenState::MANAGE_PANEL;
+        managePanelRowIndex = 0;
+        requestUpdate(true);
+        return;
+      }
+      const int total = static_cast<int>(viewEntries.size());
+      if (total > 0) {
+        buttonNavigator.onPress({MappedInputManager::Button::Down}, [this, total] {
+          selectorIndex = (selectorIndex + 1) % total;
+          requestUpdate();
+        });
+        buttonNavigator.onPress({MappedInputManager::Button::Up}, [this, total] {
+          selectorIndex = (selectorIndex + total - 1) % total;
+          requestUpdate();
+        });
+        buttonNavigator.onSideNextContinuous([this, total] {
+          selectorIndex = ButtonNavigator::nextPageIndex(selectorIndex, total, 3);
+          requestUpdate();
+        });
+        buttonNavigator.onSidePreviousContinuous([this, total] {
+          selectorIndex = ButtonNavigator::previousPageIndex(selectorIndex, total, 3);
+          requestUpdate();
+        });
+        // Page skip on hold for panel buttons
+        buttonNavigator.onContinuous({MappedInputManager::Button::Right}, [this, total] {
+          selectorIndex = ButtonNavigator::nextPageIndex(selectorIndex, total, 3);
+          requestUpdate();
+        });
+        buttonNavigator.onContinuous({MappedInputManager::Button::Left}, [this, total] {
+          selectorIndex = ButtonNavigator::previousPageIndex(selectorIndex, total, 3);
+          requestUpdate();
+        });
+      }
+    }
+
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      if (skipNextBackRelease) {
+        skipNextBackRelease = false;
+      } else {
+        activityManager.popActivity();
+      }
+      return;
+    }
+
+    // --- Touch (additive; the button handling around it is untouched) ---
+    bool touchOpen = false;
+    bool touchHold = false;
+    if (mappedInput.hasTouch()) {
+      const int sw = renderer.getScreenWidth();
+      int tx = 0;
+      int ty = 0;
+
+      // Page flip: swipe up = next page, swipe down = previous, wrapping at the ends.
+      const auto swipe = mappedInput.wasSwipe();
+      if ((swipe == MappedInputManager::SwipeDir::Up ||
+           swipe == MappedInputManager::SwipeDir::Down) &&
+          viewEntries.size() > 3) {
+        const int pages = (static_cast<int>(viewEntries.size()) + 2) / 3;
+        const int cur = static_cast<int>(selectorIndex) / 3;
+        const int next = (swipe == MappedInputManager::SwipeDir::Up) ? (cur + 1) % pages
+                                                                     : (cur + pages - 1) % pages;
+        selectorIndex = static_cast<size_t>(next) * 3;
+        requestUpdate();
+        return;
+      }
+
+      const int pageStart = (static_cast<int>(selectorIndex) / 3) * 3;
+      const int totalEntries = static_cast<int>(viewEntries.size());
+      auto entryAt = [&](const int x, const int y) -> int {
+        return cardLayout_.hitTest(x, y, sw, pageStart, totalEntries);
+      };
+
+      if (mappedInput.wasScreenTapped(tx, ty)) {
+        // Tapping in the 48px Top Header band (outside back arrow) opens the filter panel
+        if (ty < 48) {
+          if (!HeaderBackTapTarget::contains(tx, ty)) {
+            filterPanel.open();
+            requestUpdate(true);
+          }
+          return;
+        }
+
+        // Tapping anywhere in the 48px Bottom Manage bar opens the manage panel
+        if (ty >= renderer.getScreenHeight() - 48) {
+          screenState = ScreenState::MANAGE_PANEL;
+          managePanelRowIndex = 0;
+          requestUpdate(true);
+          return;
+        }
+
+        const int hit = entryAt(tx, ty);
+        if (hit >= 0) {
+          selectorIndex = static_cast<size_t>(hit);
+          touchOpen = true;
+        }
+      } else if (mappedInput.isScreenTouchHeld(tx, ty) && entryAt(tx, ty) >= 0 &&
+                 mappedInput.wasScreenLongPress(tx, ty)) {
+        // Checked against the live position first: wasScreenLongPress() suppresses
+        // the whole contact as soon as it is consumed, wherever the finger is.
+        selectorIndex = static_cast<size_t>(entryAt(tx, ty));
+        touchHold = true;
+      }
+    }
+
+    if (!viewEntries.empty() &&
+        (mappedInput.wasReleased(MappedInputManager::Button::Confirm) || touchOpen || touchHold)) {
+      const int selPage = static_cast<int>(selectorIndex) / 3;
+      if (selPage != cachedPage) loadPageCache(selPage);
+
+      const int slot = static_cast<int>(selectorIndex) % 3;
+      // Full epub path and title live in the ao3_library_info sidecar (page cache)
+      const std::string epubPath(pageCache[slot].filepath);
+      const std::string epubTitle(
+          pageCache[slot].title[0] ? pageCache[slot].title : viewEntries[selectorIndex].title);
+      const uint32_t hash = viewEntries[selectorIndex].cacheHash;
+
+      if ((touchHold || (!touchOpen && mappedInput.getHeldTime() >= 1000)) && !epubPath.empty()) {
+        // Long-press → BookAction menu
+        auto handler = [this, epubPath, hash](const ActivityResult& res) {
+          g_silentReturnHint = {};
+          if (const auto* actionRes = std::get_if<BookActionResult>(&res.data)) {
+            if (actionRes->modified) {
+              if (actionRes->deleted || actionRes->archived) {
+                if (actionRes->deleted && !actionRes->deletedInBrowser) {
+                  Ao3Librarian::tombstoneRecord(epubPath);
+                  if (Storage.remove(epubPath.c_str())) {
+                    Epub(epubPath, "/.crosspoint").clearCache();
+                  }
+                }
+                // archived: tombstone + move + cache re-key already done inside archiveFic()
+                // just remove from in-RAM view
+
+                auto it = std::find_if(viewEntries.begin(), viewEntries.end(),
+                                       [hash](const ViewEntry& v) { return v.cacheHash == hash; });
+                if (it != viewEntries.end()) viewEntries.erase(it);
+
+                if (!viewEntries.empty()) {
+                  if (selectorIndex >= viewEntries.size()) selectorIndex = viewEntries.size() - 1;
+                } else {
+                  selectorIndex = 0;
+                }
+                cachedPage = -1;
+              } else if (actionRes->indexingCompleted) {
+                rebuildViewEntries();
+              } else {
+                // status change or mark for later — reload page cache
+                loadPageCache(cachedPage);
+              }
+              requestUpdate(true);
+            }
+          }
+        };
+        g_silentReturnHint = {SILENT_TARGET_AO3_LIBRARY, static_cast<uint8_t>(mode_),
+                              static_cast<int16_t>(selectorIndex)};
+        startActivityForResult(
+            std::make_unique<BookActionActivity>(renderer, mappedInput, epubPath, epubTitle,
+                                                 BookActionMode::FULL, true),
+            handler);
+      } else if (!epubPath.empty()) {
+        APP_STATE.ao3LibraryReturnIndex = static_cast<int>(selectorIndex);
+        APP_STATE.dashboardReturnTab = -1;
+        APP_STATE.dashboardReturnIndex = -1;
+        activityManager.goToReader(epubPath);
+      }
+      return;
+    }
+  }
+
+  // --- STATE: MANAGE_PANEL ---
+  else if (screenState == ScreenState::MANAGE_PANEL) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+      screenState = ScreenState::LIBRARY;
+      requestUpdate(true);
+      return;
+    }
+
+    // The secondary panel keeps both recovery and selected-book reindexing.
+    // When its index is empty only recovery can be selected.
+    auto cycleNext = [this] {
+      const int availableRows = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty() ? 2 : 1;
+      managePanelRowIndex = (managePanelRowIndex + 1) % availableRows;
+      requestUpdate(true);
+    };
+    auto cyclePrev = [this] {
+      const int availableRows = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty() ? 2 : 1;
+      managePanelRowIndex = (managePanelRowIndex + availableRows - 1) % availableRows;
+      requestUpdate(true);
+    };
+
+    if (mappedInput.wasReleased(MappedInputManager::Button::Down) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+      cycleNext();
+      return;
+    }
+    if (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Left)) {
+      cyclePrev();
+      return;
+    }
+
+    bool executeManagePanel = mappedInput.wasReleased(MappedInputManager::Button::Confirm);
+
+    int tx = 0, ty = 0;
+    if (mappedInput.wasScreenTapped(tx, ty)) {
+      const auto& metrics = UITheme::getInstance().getMetrics();
+      const int panelH = 216;
+      const int panelY = renderer.getScreenHeight() - panelH - metrics.buttonHintsHeight;
+
+      if (ty < panelY) {
+        // Tap outside: close panel
+        screenState = ScreenState::LIBRARY;
+        requestUpdate(true);
+        return;
+      } else {
+        const int firstRowY = panelY + 62;
+        if (ty >= firstRowY && ty <= firstRowY + 52) {
+          managePanelRowIndex = 0;
+          executeManagePanel = true;
+        } else if (ty >= firstRowY + 60 && ty <= firstRowY + 60 + 52) {
+          managePanelRowIndex = 1;
+          executeManagePanel = mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty();
+        }
+      }
+    }
+
+    if (executeManagePanel) {
+      if (managePanelRowIndex == 0 && mode_ != Ao3LibraryMode::REGULAR) {
+        screenState = ScreenState::LIBRARY;
+        Ao3TagMergeStore::unload();
+        MARKED_FOR_LATER_STORE.clearEntries();
+        filterPanel.freeMemory();
+        viewEntries.clear();
+        viewEntries.shrink_to_fit();
+        cachedPage = -1;
+        indexState = IndexState::UNKNOWN;
+        auto handler = [this](const ActivityResult&) {
+          Ao3TagMergeStore::load();
+          MARKED_FOR_LATER_STORE.loadFromFile();
+          rebuildViewEntries();
+          requestUpdate(true);
+        };
+        startActivityForResult(std::make_unique<Ao3IndexActivity>(
+            renderer, mappedInput, Ao3IndexMode::DIRECTORY, "", false, false, mode_), handler);
+      } else if (managePanelRowIndex == 1 && mode_ != Ao3LibraryMode::REGULAR) {
+        // Recovery must not displace the original selected-book reindex action.
+        screenState = ScreenState::LIBRARY;
+        if (selectorIndex < viewEntries.size()) {
+          std::string bookPath;
+          if (Ao3Librarian::readPathForHash(viewEntries[selectorIndex].cacheHash, bookPath)) {
+            auto handler = [this](const ActivityResult&) {
+              rebuildViewEntries();
+              requestUpdate(true);
+            };
+            startActivityForResult(std::make_unique<Ao3IndexActivity>(
+                renderer, mappedInput, Ao3IndexMode::SINGLE, bookPath,
+                false, false, mode_), handler);
+          }
+        }
+        requestUpdate(true);
+      } else if (managePanelRowIndex == 0) {
+        // Main library: Index New Books
+        bool hasFolder = (mode_ == Ao3LibraryMode::BOOKMARKS);
+        if (!hasFolder) {
+          const char* settingsPath = "/.crosspoint/ao3_settings.json";
+          if (Storage.exists(settingsPath)) {
+            String json = Storage.readFile(settingsPath);
+            if (!json.isEmpty()) {
+              JsonDocument doc;
+              if (!deserializeJson(doc, json)) {
+                std::string folder = doc["ao3Folder"] | "";
+                hasFolder = !folder.empty();
+              }
+            }
+          }
+        }
+        if (!hasFolder) {
+          // Redirect to settings
+          screenState = ScreenState::MANAGE_PANEL;  // close panel first
+          FilterMode oldMode = filterMode;
+          std::string oldFolder = ao3Folder;
+          auto handler = [this, oldMode, oldFolder](const ActivityResult&) {
+            loadFilterMode();
+            bool modeChanged = (oldMode != filterMode);
+            bool folderChangedInTreeMode =
+                (filterMode == FilterMode::FOLDER_TREE && oldFolder != ao3Folder);
+            if (modeChanged || folderChangedInTreeMode) {
+              filterPanel.resetFilter();
+            }
+            rebuildViewEntries();
+            requestUpdate(true);
+          };
+          startActivityForResult(
+              std::make_unique<Ao3LibrarySettingsActivity>(renderer, mappedInput), handler);
+        } else {
+          // Unload stores and vectors to free RAM, then launch Ao3IndexActivity
+          Ao3TagMergeStore::unload();
+          MARKED_FOR_LATER_STORE.clearEntries();
+          for (auto& v : wrappedSummary) {
+            v.clear();
+            v.shrink_to_fit();
+          }
+          filterPanel.freeMemory();
+          viewEntries.clear();
+          viewEntries.shrink_to_fit();
+          cachedPage = -1;
+          indexState = IndexState::UNKNOWN;  // mark for rebuild on return
+          screenState = ScreenState::LIBRARY;
+          auto handler = [this](const ActivityResult&) {
+            g_silentReturnHint = {};
+            Ao3TagMergeStore::load();
+            MARKED_FOR_LATER_STORE.loadFromFile();
+            rebuildViewEntries();
+            requestUpdate(true);
+          };
+          g_silentReturnHint = {SILENT_TARGET_AO3_LIBRARY, static_cast<uint8_t>(mode_),
+                                static_cast<int16_t>(selectorIndex)};
+          startActivityForResult(
+              std::make_unique<Ao3IndexActivity>(renderer, mappedInput, Ao3IndexMode::DIRECTORY, "",
+                                                 false, false, mode_),
+              handler);
+        }
+      } else if (mode_ == Ao3LibraryMode::REGULAR) {
+        // "AO3 Library Settings"
+        screenState = ScreenState::LIBRARY;
+        FilterMode oldMode = filterMode;
+        std::string oldFolder = ao3Folder;
+        auto handler = [this, oldMode, oldFolder](const ActivityResult&) {
+          loadFilterMode();
+          bool modeChanged = (oldMode != filterMode);
+          bool folderChangedInTreeMode =
+              (filterMode == FilterMode::FOLDER_TREE && oldFolder != ao3Folder);
+          if (modeChanged || folderChangedInTreeMode) {
+            filterPanel.resetFilter();
+          }
+          rebuildViewEntries();
+          requestUpdate(true);
+        };
+        startActivityForResult(std::make_unique<Ao3LibrarySettingsActivity>(renderer, mappedInput),
+                               handler);
+      }
+      return;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  render
+// ---------------------------------------------------------------------------
+
+void Ao3LibraryActivity::render(RenderLock&& lock) {
+  if (filterPanel.isFullScreen()) {
+    filterPanel.renderPicker();
+    return;
+  }
+
+  // Composited full-screen: library background + optional filter or manage overlay
+  renderLibrary(lock);
+
+  if (filterPanel.isOverlayOpen()) {
+    filterPanel.renderOverlay();
+  } else if (screenState == ScreenState::MANAGE_PANEL) {
+    renderManagePanel();
+  }
+
+  renderer.displayBuffer();
+}
+
+// ---------------------------------------------------------------------------
+//  renderLibrary — renders standard book list (or empty messages)
+// ---------------------------------------------------------------------------
+
+void Ao3LibraryActivity::renderLibrary(RenderLock& lock) {
+  renderer.clearScreen();
+
+  int titleX = 15;
+  if (mappedInput.hasTouch()) {
+    const int size = 32;
+    const int rowBytes = (size + 7) / 8;
+    for (int row = 0; row < size; row++) {
+      for (int col = 0; col < size; col++) {
+        const uint8_t byte = icon_header_back_32.bits[row * rowBytes + (col >> 3)];
+        if (((byte >> (7 - (col & 7))) & 1) == 0) {
+          renderer.drawPixel(8 + col, 8 + row, true);
+        }
+      }
+    }
+    HeaderBackTapTarget::set(0, 0, 48, 48);
+    titleX = 48;
+  } else {
+    HeaderBackTapTarget::clear();
+  }
+
+  // Draw page counter first (when > 1 page) so we know the exact space left for the title
+  int rightLimit = renderer.getScreenWidth() - 36;  // 10px before the filter triangle at width - 26
+  if (indexState == IndexState::OK && static_cast<int>(viewEntries.size()) > 3) {
+    const int startIdx = (selectorIndex / 3) * 3;
+    char pageBuf[32];
+    snprintf(pageBuf, sizeof(pageBuf), "%d / %d", (startIdx / 3) + 1,
+             (static_cast<int>(viewEntries.size()) + 2) / 3);
+    const int counterX =
+        renderer.getScreenWidth() - 36 - renderer.getTextWidth(SMALL_FONT_ID, pageBuf);
+    renderer.drawText(SMALL_FONT_ID, counterX, 15, pageBuf);
+    rightLimit = counterX - 10;
+  }
+
+  const char* rawTitle =
+      filterPanel.hasActiveFilter()
+          ? filterPanel.activeFandom()
+          : (mode_ == Ao3LibraryMode::BOOKMARKS
+                 ? "Bookmarked Fics"
+                 : (mode_ == Ao3LibraryMode::REPOSITORY ? "AO3 Repository" : "AO3 Library"));
+
+  const int maxTitleWidth = std::max(0, rightLimit - titleX);
+  const std::string headerTitle =
+      renderer.truncatedText(UI_12_FONT_ID, rawTitle, maxTitleWidth, EpdFontFamily::BOLD);
+
+  renderer.drawText(UI_12_FONT_ID, titleX, 12, headerTitle.c_str(), true, EpdFontFamily::BOLD);
+  renderer.drawLine(0, 48, renderer.getScreenWidth() - 1, 48);
+
+  // States handling
+  if (indexState == IndexState::UNKNOWN) {
+    renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2, "Loading...");
+    return;
+  }
+
+  // Triangle indicator in header — pointing down when filter closed, up when open
+  {
+    const int tx = renderer.getScreenWidth() - 26;
+    const int ty = 26;
+    if (filterPanel.isOverlayOpen()) {
+      // Triangle pointing up (filter is open)
+      const int xPts[] = {tx, tx + 12, tx + 6};
+      const int yPts[] = {ty + 5, ty + 5, ty - 5};
+      renderer.fillPolygon(xPts, yPts, 3, Black);
+    } else {
+      // Solid black triangle pointing down (filter accessible via Down button)
+      const int xPts[] = {tx, tx + 12, tx + 6};
+      const int yPts[] = {ty - 5, ty - 5, ty + 5};
+      renderer.fillPolygon(xPts, yPts, 3, Black);
+    }
+  }
+
+  if (indexState == IndexState::MISSING || (indexState == IndexState::OK && viewEntries.empty())) {
+    if (filterPanel.hasActiveFilter() || filterPanel.hasActiveRatingStatusFilter() ||
+        filterPanel.hasActiveSearch()) {
+      renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 12,
+                                "No matches for current filter.");
+    } else if (mode_ == Ao3LibraryMode::BOOKMARKS) {
+      renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 12,
+                                "No bookmarked fics yet.");
+      renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2 + 12,
+                                "Bookmark a fic from the hold CONFIRM menu.");
+    } else if (mode_ == Ao3LibraryMode::REPOSITORY) {
+      renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 12,
+                                "No archived fics yet.");
+    } else {
+      renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 12,
+                                "No AO3 books indexed yet.");
+      renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2 + 12,
+                                "Press SIDE UP to index new books.");
+    }
+  } else if (indexState == IndexState::CORRUPT) {
+    renderer.drawCenteredText(UI_10_FONT_ID, renderer.getScreenHeight() / 2 - 12,
+                              "Library index missing or corrupt.");
+    renderer.drawCenteredText(SMALL_FONT_ID, renderer.getScreenHeight() / 2 + 12,
+                              mode_ == Ao3LibraryMode::REGULAR
+                                  ? "Open a book to recreate it."
+                                  : "Press SIDE UP to reindex bookmarks.");
+  } else {
+    if (readOnlyIndex_) {
+      char warning[80];
+      snprintf(warning, sizeof(warning), "Read-only: showing up to %u of %u records",
+               static_cast<unsigned>(MAX_LIBRARY_BOOKS),
+               static_cast<unsigned>(totalIndexRecords_));
+      renderer.drawCenteredText(SMALL_FONT_ID, 51, warning);
+    }
+    const int startIdx = (selectorIndex / 3) * 3;
+    const int endIdx = std::min(startIdx + 3, static_cast<int>(viewEntries.size()));
+
+    const auto& metrics = UITheme::getInstance().getMetrics();
+
+    const int contentTop = 48;
+    const int bottomReserve = (metrics.buttonHintsHeight > 0)
+                                  ? metrics.buttonHintsHeight
+                                  : (mappedInput.hasTouch() ? 48 : kBottomArrowRaise);
+    const int contentEnd = renderer.getScreenHeight() - bottomReserve;
+    cardLayout_ = Ao3CardListLayout::compute(renderer, contentTop, contentEnd);
+
+    const int currentPage = static_cast<int>(selectorIndex) / 3;
+    if (currentPage != cachedPage) {
+      loadPageCache(currentPage);
+    }
+
+    for (int i = startIdx; i < endIdx; i++) {
+      const int slot = i - startIdx;
+      const bool selected = (i == static_cast<int>(selectorIndex)) &&
+                            (screenState == ScreenState::LIBRARY) && !filterPanel.isOpen();
+      Ao3CardRenderer::renderCard(renderer, lock, cardLayout_.entryTop[slot], viewEntries[i],
+                                  pageCache[slot], pageCacheStatus[slot], wrappedSummary[slot],
+                                  selected, pageCacheMarkedPosition[slot]);
+      if (i < endIdx - 1) {
+        const int divY = contentTop + (slot + 1) * cardLayout_.entrySlot;
+        renderer.drawLine(15, divY, renderer.getScreenWidth() - 15, divY);
+      }
+    }
+  }
+
+  // Draw Button hints
+  const char* manageLabel = "Manage";
+  const auto labels = (swapNavButtons && screenState == ScreenState::LIBRARY && !filterPanel.isOpen())
+                          ? mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), manageLabel, "Filter")
+                          : mappedInput.mapLabels(tr(STR_BACK), tr(STR_SELECT), tr(STR_DIR_UP),
+                                                  tr(STR_DIR_DOWN));
+  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+
+  // Bottom Manage bar (touch) or 'Up' triangle indicator (buttons) when Manage Panel is closed
+  if (screenState != ScreenState::MANAGE_PANEL) {
+    const auto& metrics = UITheme::getInstance().getMetrics();
+    if (mappedInput.hasTouch()) {
+      const int barH = 48;
+      const int barTop = renderer.getScreenHeight() - barH;
+      renderer.drawLine(0, barTop, renderer.getScreenWidth() - 1, barTop);
+
+      const char* touchManageLabel = "Manage";
+      const int textW = renderer.getTextWidth(SMALL_FONT_ID, touchManageLabel);
+      const int triW = 12;
+      const int gap = 10;
+      const int totalW = textW + gap + triW;
+      const int startX = (renderer.getScreenWidth() - totalW) / 2;
+      const int centerY = barTop + barH / 2;
+
+      const int labelY = centerY - renderer.getLineHeight(SMALL_FONT_ID) / 2;
+      renderer.drawText(SMALL_FONT_ID, startX, labelY, touchManageLabel);
+
+      const int tx = startX + textW + gap;
+      const int xPts[] = {tx + 6, tx, tx + 12};
+      const int yPts[] = {centerY - 5, centerY + 5, centerY + 5};
+      renderer.fillPolygon(xPts, yPts, 3, Black);
+    } else {
+      const int tx = renderer.getScreenWidth() - 26;
+      const int hintsY = bottomArrowBaseY(renderer.getScreenHeight(), metrics.buttonHintsHeight);
+      const int ty = hintsY + metrics.buttonHintsHeight / 2;
+
+      // ▲ pointing up
+      const int xPts[] = {tx + 6, tx, tx + 12};
+      const int yPts[] = {ty - 5, ty + 5, ty + 5};
+      renderer.fillPolygon(xPts, yPts, 3, Black);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  renderManagePanel — "Manage AO3 Library" slide-up panel from bottom
+// ---------------------------------------------------------------------------
+
+void Ao3LibraryActivity::renderManagePanel() {
+  const int screenWidth = renderer.getScreenWidth();
+  const int screenHeight = renderer.getScreenHeight();
+  const auto& metrics = UITheme::getInstance().getMetrics();
+
+  // Panel dimensions: 216px tall, anchored to bottom above the hints bar
+  const int panelH = 216;
+  const int panelY = screenHeight - panelH - metrics.buttonHintsHeight;
+  const int margin = 20;
+  const int rowHeight = 52;
+  const int rowGap = 8;
+
+  // White filled background
+  renderer.fillRoundedRect(0, panelY, screenWidth, panelH + metrics.buttonHintsHeight, 0, White);
+  // Top 6px shadow line
+  for (int i = 0; i < 6; i++) {
+    renderer.drawLine(0, panelY + i, screenWidth, panelY + i);
+  }
+
+  // Panel header
+  const char* panelTitle = mode_ == Ao3LibraryMode::BOOKMARKS
+                               ? "Manage Bookmarks"
+                               : (mode_ == Ao3LibraryMode::REPOSITORY
+                                      ? "AO3 Repository"
+                                      : "Manage AO3 Library");
+  renderer.drawText(UI_12_FONT_ID, margin + 12, panelY + 22, panelTitle, true, EpdFontFamily::BOLD);
+
+  // Row definitions
+  const char* rowLabels[2] = {
+      mode_ == Ao3LibraryMode::REGULAR ? "Index New Books" :
+          (mode_ == Ao3LibraryMode::BOOKMARKS ? "Recover Missing Bookmarks" : "Recover Missing Repository"),
+      mode_ == Ao3LibraryMode::REGULAR ? "Settings" : "Reindex Selected Book"};
+  const char* rowDescs[2] = {
+      mode_ == Ao3LibraryMode::REGULAR
+          ? "Scan AO3 folder & find unindexed epubs"
+          : "Index missing EPUBs in secondary folder",
+      mode_ == Ao3LibraryMode::REGULAR
+          ? "Set AO3 folder & Filter mode"
+          : "Refresh the selected book in this library"};
+
+  const int firstRowY = panelY + 62;
+  for (int i = 0; i < 2; i++) {
+    const int rowY = firstRowY + i * (rowHeight + rowGap);
+    const bool enabled = i == 0 || mode_ == Ao3LibraryMode::REGULAR || !viewEntries.empty();
+    const bool sel = enabled && managePanelRowIndex == i;
+
+    if (sel) {
+      renderer.fillRoundedRect(margin, rowY, screenWidth - 2 * margin, rowHeight, 6, true, true,
+                               true, true, LightGray);
+    }
+
+    renderer.drawText(UI_10_FONT_ID, margin + 12, rowY + 4, rowLabels[i], true);
+    renderer.drawText(SMALL_FONT_ID, margin + 12, rowY + 26, rowDescs[i]);
+    if (!enabled) {
+      for (int py = rowY; py < rowY + rowHeight; ++py)
+        for (int px = margin; px < screenWidth - margin; ++px)
+          if ((px + py) % 2 == 0) renderer.drawPixel(px, py, false);
+    }
+  }
+
+  // Button hints override for the panel
+  const auto labels =
+      mappedInput.mapLabels(tr(STR_BACK), "Select", tr(STR_DIR_UP), tr(STR_DIR_DOWN));
+  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+
+  // Manage panel triangle indicator — in button hints bar on button devices, same X as header triangle
+  if (!mappedInput.hasTouch()) {
+    const int tx = renderer.getScreenWidth() - 26;
+    const int hintsY = bottomArrowBaseY(renderer.getScreenHeight(), metrics.buttonHintsHeight);
+    const int ty = hintsY + metrics.buttonHintsHeight / 2;
+    if (screenState == ScreenState::MANAGE_PANEL) {
+      // ▼ pointing down when panel is open
+      const int xPts[] = {tx, tx + 12, tx + 6};
+      const int yPts[] = {ty - 5, ty - 5, ty + 5};
+      renderer.fillPolygon(xPts, yPts, 3, Black);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+//  rebuildViewEntries
+// ---------------------------------------------------------------------------
+
+void Ao3LibraryActivity::rebuildViewEntries() {
+  viewEntries.clear();
+  readOnlyIndex_ = false;
+  totalIndexRecords_ = 0;
+  const char* indexPath = indexPath_;
+
+  if (!Storage.exists(indexPath)) {
+    indexState = IndexState::MISSING;
+    return;
+  }
+
+  HalFile f;
+  if (!Storage.openFileForRead("AO3L", indexPath, f)) {
+    indexState = IndexState::CORRUPT;
+    return;
+  }
+
+  char magic[4];
+  uint8_t version;
+  uint16_t recordCount;
+  uint32_t nextSequence;
+  uint8_t reserved;
+
+  const bool readOk = f.read(magic, 4) == 4 && f.read(&version, 1) == 1 &&
+                      f.read((uint8_t*)&recordCount, 2) == 2 &&
+                      f.read((uint8_t*)&nextSequence, 4) == 4 && f.read(&reserved, 1) == 1;
+
+  if (!readOk || memcmp(magic, "AO3X", 4) != 0 || version != 1) {
+    f.close();
+    indexState = IndexState::CORRUPT;
+    return;
+  }
+
+  const uint64_t requiredSize = static_cast<uint64_t>(INDEX_HEADER_SIZE) +
+                                static_cast<uint64_t>(recordCount) * sizeof(CompactIndexRecord);
+  if (f.fileSize64() < requiredSize) {
+    f.close();
+    indexState = IndexState::CORRUPT;
+    return;
+  }
+  totalIndexRecords_ = recordCount;
+  readOnlyIndex_ = recordCount > MAX_LIBRARY_BOOKS;
+
+  const FilterHashes filterHashes = filterPanel.prepareForRebuild();
+  std::vector<SearchFilter> searchFilters;
+  filterPanel.buildSearchFilters(searchFilters);
+  viewEntries.reserve(std::min<uint16_t>(recordCount, MAX_LIBRARY_BOOKS));
+
+  CompactIndexRecord rec;
+  for (uint16_t i = 0; i < recordCount; i++) {
+    if (f.read((uint8_t*)&rec, sizeof(rec)) != sizeof(rec)) break;
+    if (rec.flags & AO3_FLAG_TOMBSTONE) continue;
+    ViewEntry v = buildViewEntry(rec);
+    if (filterPanel.passesFilter(v, filterHashes) &&
+        filterPanel.matchesSearch(rec, searchFilters) &&
+        viewEntries.size() < MAX_LIBRARY_BOOKS) {
+      viewEntries.push_back(v);
+    }
+    yield();
+  }
+  f.close();
+
+  filterPanel.sortEntries(viewEntries);
+  indexState = IndexState::OK;
+  cachedPage = -1;
+  buttonsSetup = false;
+
+  // A restored index (silent-restart resume) may exceed the filtered list
+  if (selectorIndex >= viewEntries.size()) {
+    selectorIndex = viewEntries.empty() ? 0 : viewEntries.size() - 1;
+  }
+}
